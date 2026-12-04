@@ -62,6 +62,15 @@ def test_cached_page_ids_are_not_charged():
     assert (e["cached"], e["to_look_up"], e["no_vin"], e["route"], e["calls"]) == (6, 4, 4, "pull", 6)
 
 
+def test_page_id_dealer_with_unknown_size_has_no_per_vehicle_route():
+    ids = [f"id:{i:032x}" for i in range(25)]
+    est = eng.estimate_marketcheck({FORD: ids, MOTORS: 5}, CFG, eng.InMemoryStore())
+    f = est["stores"][FORD]
+    assert f["route"] == "pull" and f["calls"] is None and f["pull_probe_calls"] == 1
+    assert est["unknown_cost_stores"] == [FORD] and est["routes"][FORD] == "pull"
+    assert est["total_calls"] == 5 + 1 and est["fits_this_month"] is None
+
+
 def test_totals_against_the_month_and_the_run_budget():
     store = eng.InMemoryStore()
     store.record_calls(430)

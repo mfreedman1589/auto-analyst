@@ -171,17 +171,19 @@ listings}`; without it a store's pull cost is unknown.
      "pull_probe_calls": 0 | 1,     # 1 = one call would be needed to learn the listing count
      "pull_over_cap": bool,         # listing_count > page_cap: a sliced pull, cost not predictable
      "route": "cached" | "pull" | "vehicles",
-     "calls": int}},
+     "calls": int | None}},         # None: only a pull works and its size is not known
  "routes": {domain: "pull" | "vehicles"},   # for run_scan(marketcheck_routes=...)
  "probe_calls": 0 | 1,                      # the run's single reachability call
- "total_calls": int,
+ "total_calls": int,                        # known costs only
+ "unknown_cost_stores": [domain],           # stores whose cost is not in total_calls
  "calls_this_month": int, "monthly_cap": int | None,
- "calls_left_this_month": int | None, "fits_this_month": bool,
- "run_budget": int, "fits_run_budget": bool}
+ "calls_left_this_month": int | None, "fits_this_month": bool | None,
+ "run_budget": int, "fits_run_budget": bool | None}    # None while a cost is unknown
 ```
 
-The cheaper known route is chosen; a tie goes to the pull, and so does a store
-whose links mostly carry page IDs (only a pull can match those).
+The cheaper known route is chosen; a tie goes to the pull. A store whose links
+mostly carry page IDs can only be matched by a pull, so it gets the pull even
+when that costs more, and `calls` is `None` when its listing count is unknown.
 
 ### Facts JSON
 

@@ -804,13 +804,15 @@ def estimate_marketcheck(blocked, config, store, listing_counts=None, clock=None
           "vehicle_calls": int,
           "listing_count": int | None, "pull_calls": int | None,
           "pull_unknown": bool, "pull_probe_calls": 0 | 1, "pull_over_cap": bool,
-          "route": "cached" | "pull" | "vehicles", "calls": int}},
+          "route": "cached" | "pull" | "vehicles",
+          "calls": int | None}},                    # None: needs a pull of unknown size
       "routes": {domain: "pull" | "vehicles"},     # pass to run_scan(marketcheck_routes=)
       "probe_calls": 0 | 1,                         # the run's one reachability call
-      "total_calls": int,
+      "total_calls": int,                           # known costs only
+      "unknown_cost_stores": [domain],              # stores whose cost is not in total_calls
       "calls_this_month": int, "monthly_cap": int | None,
-      "calls_left_this_month": int | None, "fits_this_month": bool,
-      "run_budget": int, "fits_run_budget": bool}
+      "calls_left_this_month": int | None, "fits_this_month": bool | None,
+      "run_budget": int, "fits_run_budget": bool | None}   # None while a cost is unknown
     """
     clock = clock or utcnow
     listing_counts = {str(d).replace('www.', '').lower(): n for d, n in (listing_counts or {}).items()}
@@ -859,26 +861,31 @@ def estimate_marketcheck(blocked, config, store, listing_counts=None, clock=None
                  "pull_calls": pull_calls, "pull_unknown": pull_calls is None,
                  "pull_probe_calls": 1 if listing_count is None else 0,
                  "pull_over_cap": pull_over_cap}
+        # Most of the links carry page IDs: only a pull can match those (the
+        # engine's own rule for such dealers).
+        needs_pull = no_vin is not None and (len(unknown) - no_vin) < max(1, int(len(unknown) * 0.5))
         if to_look_up == 0:
             entry["route"], entry["calls"] = "cached", 0
-        elif pull_calls is not None and (
-                pull_calls <= vehicle_calls
-                or (no_vin is not None and (len(unknown) - no_vin) < max(1, int(len(unknown) * 0.5)))):
-            # cheaper, or most of the report's links carry page IDs (only a pull can match those)
+        elif pull_calls is not None and (pull_calls <= vehicle_calls or needs_pull):
             entry["route"], entry["calls"] = "pull", pull_calls
+        elif needs_pull:
+            entry["route"], entry["calls"] = "pull", None      # the only route, size not known
         else:
             entry["route"], entry["calls"] = "vehicles", vehicle_calls
         if entry["route"] != "cached":
             routes[dom] = entry["route"]
         stores[dom] = entry
-    live = sum(e["calls"] for e in stores.values())
-    probe = 1 if live else 0
+    unknown_cost = sorted(d for d, e in stores.items() if e["calls"] is None)
+    live = sum(e["calls"] or 0 for e in stores.values())
+    probe = 1 if (live or unknown_cost) else 0
     total = live + probe
     used = int(store.calls_this_month() or 0)
     cap = int(config.monthly_cap or 0) or None
     left = max(0, cap - used) if cap else None
     run_budget = int(config.budget or 0) * config.auto_passes()
     return {"stores": stores, "routes": routes, "probe_calls": probe, "total_calls": total,
+            "unknown_cost_stores": unknown_cost,
             "calls_this_month": used, "monthly_cap": cap, "calls_left_this_month": left,
-            "fits_this_month": True if left is None else total <= left,
-            "run_budget": run_budget, "fits_run_budget": total <= run_budget}
+            "fits_this_month": None if unknown_cost else (True if left is None else total <= left),
+            "run_budget": run_budget,
+            "fits_run_budget": None if unknown_cost else total <= run_budget}
