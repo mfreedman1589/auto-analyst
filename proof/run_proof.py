@@ -63,6 +63,54 @@ def comparable(result):
             "csv_sold": (result["csv"].get("sold") or {}).get("sha1")}
 
 
+def render_cache_proof(cp):
+    yn = lambda b: "yes" if b else "NO"
+    t, e, b, x = cp["twice"], cp["estimate"], cp["budget_stop"], cp["expiry"]
+    f, s2 = t["first_run"], t["second_run"]
+    out = ["## Cache and budget proof (engine, fake MarketCheck, one store shared across runs)", "",
+           f"Blocked dealers: {len(t['blocked_domains'])}, {sum(t['blocked_domains'].values())} viewed vehicles. "
+           "Pages come from the page-result cache after the first run (0 fetched).", "",
+           "**Same input twice**", "",
+           f"- first run: {f['marketcheck_calls']} MarketCheck calls, {f['resolved']} vehicles resolved, "
+           f"{f['leftover']} left; ledger for the month {f['ledger_month_total']}",
+           f"- second run: {s2['marketcheck_calls']} calls, {s2['cache_hits']} answered from the store, "
+           f"{s2['pages_fetched']} pages fetched; ledger still {s2['ledger_month_total']}",
+           f"- second run made 0 calls: {yn(t['second_run_zero_calls'])}; same statuses: {yn(t['same_statuses'])}",
+           f"- store after: {json.dumps(t['store_after'])}", "",
+           f"**Budget stop part-way** (one pass of {b['budget']} calls, then a normal run)", "",
+           f"- stopped run: {b['stopped_run']['marketcheck_calls']} calls, stop reason "
+           f"`{b['stopped_run']['stop_reason']}`, {b['stopped_run']['resolved']} vehicles resolved, "
+           f"{b['stopped_run']['leftover']} left",
+           f"- in the store after the stop: {json.dumps(b['store_after_stop'])}; dealers fully pulled: "
+           f"{len(b['dealers_finished_before_the_stop'])}",
+           f"- next run: {b['next_run']['marketcheck_calls']} calls, {b['next_run']['cache_hits']} answered "
+           f"from the store, {b['next_run']['leftover']} left",
+           f"- next run spent nothing on the dealers already finished: "
+           f"{yn(b['next_run_spent_nothing_on_finished_dealers'])}",
+           f"- next run spent less than a cold run ({b['cold_run_calls']} calls): "
+           f"{yn(b['next_run_spent_less_than_a_cold_run'])}; stopped + next = {b['stopped_plus_next_calls']}",
+           f"- final statuses equal a cold run's: {yn(b['next_run_matches_a_cold_run'])}", "",
+           f"**Expiry** (cache_days {x['cache_days']}, second run {x['days_later']} days later)", "",
+           f"- viewed vehicles on blocked dealers: {x['viewed_vehicles_sold']} sold, "
+           f"{x['viewed_vehicles_active']} active",
+           f"- later run: {x['later_run']['cache_hits']} answered from the store, "
+           f"{x['later_run']['marketcheck_calls']} calls",
+           f"- sold still served from the cache: {yn(x['sold_served_from_cache_after_expiry'])}; "
+           f"active looked up again: {yn(x['active_rechecked_live'])}; same statuses: {yn(x['same_statuses'])}", "",
+           "**Estimate** (listing counts given), then a run on the routes it chose", "",
+           "| store | viewed | page-ID links | per-vehicle calls | listings | pull calls | route | calls |",
+           "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for d, st in e["per_store"].items():
+        out.append(f"| {d} | {st['viewed']} | {st['no_vin']} | {st['vehicle_calls']} | {st['listing_count']} | "
+                   f"{st['pull_calls']} | {st['route']} | {st['calls']} |")
+    out += ["", f"- estimated total (with the 1 reachability call): {e['estimated_total_calls']}; "
+                f"actual: {e['actual']['marketcheck_calls']}",
+            "- without listing counts: " + ", ".join(sorted({
+                f"route {v['route']} / calls {v['calls']} / pull_unknown {v['pull_unknown']}"
+                for v in e["unknown_listing_counts"].values()})), ""]
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--original", required=True)
@@ -208,8 +256,8 @@ def main():
     if a.cache_proof and os.path.exists(a.cache_proof):
         with open(a.cache_proof, encoding="utf-8") as f:
             cp = json.load(f)
-        lines += ["## Cache and budget proof (engine, fake MarketCheck, one store)", "",
-                  "```json", json.dumps(cp, indent=1), "```", ""]
+        lines += render_cache_proof(cp)
+        lines += ["### Raw numbers", "", "```json", json.dumps(cp, indent=1), "```", ""]
     with open(a.results, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     with open(os.path.join(a.workdir, "report.json"), "w", encoding="utf-8") as f:

@@ -96,7 +96,7 @@ def main():
     out["estimate"] = {"per_store": est["stores"], "routes": est["routes"],
                        "estimated_total_calls": est["total_calls"], "actual": o_e,
                        "unknown_listing_counts": eng.estimate_marketcheck(
-                           r1.summary.blocked_domains, config(), eng.InMemoryStore())["stores"]}
+                           r1.summary.blocked_vehicles, config(), eng.InMemoryStore())["stores"]}
 
     # ---- 3. the governor stops on budget part-way ----
     s = eng.InMemoryStore(clock=clock)
