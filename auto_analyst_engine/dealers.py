@@ -72,7 +72,7 @@ def is_group_site_url(url, is_multi=False):
     Order of evidence:
       1. the "Is Group Site" column in the DealerNames tab, if filled in;
       2. the dealer's real name (sheet or its own website): a brand in the
-         name means a rooftop ("Ted Britt Ford of Chantilly"); "Group" or
+         name means a rooftop ("QA-TEST Ford of Springfield"); "Group" or
          "Dealerships" means a group site; any other named store (a truck or
          collision center) is a rooftop;
       3. only with no name at all, the old guess from the domain.
@@ -183,7 +183,7 @@ _DEALER_TYPES = {"autodealer", "automotivebusiness", "localbusiness", "organizat
 
 def _name_matches_domain(name, domain):
     """A real dealer name shares a distinctive word with its own domain
-    ("Ted Britt Ford of Chantilly" ~ tedbrittchantilly.com). Stops us picking up
+    ("QA-TEST Ford of Springfield" ~ qatestspringfield.test). Stops us picking up
     a platform name, an OEM name, or page furniture instead."""
     core = re.sub(r'[^a-z0-9]', '', domain.split('.')[0].lower())
     # 4+ letter words, plus route/highway numbers ("Ford of 495", "Route 22 Honda").
@@ -197,7 +197,7 @@ def _name_matches_domain(name, domain):
 def _clean_dealer_name(n):
     n = re.sub(r'\s+', ' ', str(n or '')).strip(' |-–—:')
     # Vehicle pages often append the VIN or a stock number to the dealer name in
-    # the title ("Ted Britt Chevrolet 2GC4KME76T1206960"). Drop any token that
+    # the title ("QA-TEST Chevrolet 1HGTESTVH00000001"). Drop any token that
     # mixes letters and digits and is 6+ characters long — no real dealer name
     # has one ("Route 1 Toyota" and "Ford of 495" are unaffected).
     toks = [t for t in n.split(' ')
@@ -218,8 +218,8 @@ _GENERIC_NAME_WORDS = {
 def _name_fits_domain_strict(name, domain):
     """For names read off VEHICLE pages: every distinctive word must appear in
     the site's own domain. A group or sister-store page can carry the seller
-    markup of another rooftop ('Ted Britt Ford of Chantilly' on
-    tedbrittfairfax.com); that must not become this site's name."""
+    markup of another rooftop ('QA-TEST Ford of Springfield' on
+    qatestshelbyville.test); that must not become this site's name."""
     core = re.sub(r'[^a-z0-9]', '', str(domain).split('.')[0].lower())
     brands = {b.lower() for b in _BRAND_WORDS}
     for w in re.findall(r'[a-z0-9]+', str(name).lower()):
@@ -278,8 +278,8 @@ def harvest_dealer_name_from_html(text, soup, domain, allow_title=True):
     except Exception:
         pass
     # Pick the candidate that explains the MOST of the domain, not merely the
-    # first one sharing a word with it: in "Commercial Trucks | Ted Britt Truck
-    # Center" both touch tedbritttrucks.com, but only the second is the name.
+    # first one sharing a word with it: in "Commercial Trucks | QA-TEST Truck
+    # Center" both touch qatesttrucks.test, but only the second is the name.
     core = re.sub(r'[^a-z0-9]', '', domain.split('.')[0].lower())
     best, best_score = None, 0
     for c in cands:

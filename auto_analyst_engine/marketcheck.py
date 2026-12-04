@@ -489,7 +489,7 @@ def resolve_dealer_marketcheck(domain, items, api_key, session, cache_out=None, 
     """
     out = {} if out is None else out
     # On the search endpoint: store-pull first (the 7/20 diagnostic confirmed
-    # source= is honored there — Hamby returned num_found=75, dealer-sized),
+    # source= is honored there — one dealer returned num_found=75, dealer-sized),
     # which resolves a whole dealer in ceil(inventory/50) calls. The VIN path
     # (proven in production 7/20: exact match to baseline) is the fallback for
     # errors, unfiltered-looking responses, and whatever a partial pull left.
