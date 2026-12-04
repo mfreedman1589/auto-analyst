@@ -634,10 +634,13 @@ def _marketcheck_phase(vdp_urls, vdp_results, config, store, session, marketchec
                 page_vins[key] = pvin
         active |= state.partial_pulls.pop(dom, set())     # an interrupted pull's pages
         key_of = {u: vehicle_key(v, url_key(u)) for u, v in items}
+        linked = "page_ids" in entry                      # this pull was matched by link
         for u, status in dom_out.items():                 # each vehicle's own answer
             key = key_of.get(u)
             if not key:
                 continue
+            if key.startswith(PAGE_ID_PREFIX) and not linked:
+                continue      # a page-ID vehicle answered by VIN matching: not worth keeping
             if status == "Available":
                 active.add(key)
                 if key.startswith(PAGE_ID_PREFIX):

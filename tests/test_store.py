@@ -171,6 +171,17 @@ def test_page_id_dealer_is_remembered_too():
     assert r1.summary.blocked_vehicles[FORD][0].startswith("id:")
 
 
+def test_page_id_answers_from_a_sliced_pull_are_not_remembered():
+    """Over the page cap the store is pulled in slices and matched by VIN, which
+    can never match a page-ID link. Those answers must not be cached as sold."""
+    urls = [page_id_url(i) for i in range(N)]
+    fake = FakeMarketCheck(urls, filler=20, big_domain=FORD, big_size=620)
+    store = eng.InMemoryStore()
+    run(urls, fake, store)
+    rec = store.get_inventory(FORD) or {"sold": {}, "active": {}}
+    assert not [k for k in list(rec["sold"]) + list(rec["active"]) if k.startswith("id:")]
+
+
 def test_never_spends_past_the_monthly_cap_but_still_serves_the_cache():
     urls, fake = blocked_site()
     store = eng.InMemoryStore()
