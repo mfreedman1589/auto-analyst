@@ -23,7 +23,31 @@ import html
 import random
 import threading
 import time
+import uuid
 from streamlit_gsheets import GSheetsConnection
+# The scan engine (page checker, MarketCheck resolution, valuation, facts JSON)
+# lives in the auto_analyst_engine package so other apps can import it.
+from auto_analyst_engine.config import (
+    EngineConfig,)
+from auto_analyst_engine.state import (
+    new_state, HARVESTED_VINS,)
+from auto_analyst_engine.store import (
+    PostgrestStore, shared_memory_store,)
+from auto_analyst_engine.vehicles import (
+    MULTIWORD_MAKES, display_model_name, is_plausible_vin, extract_vin,)
+from auto_analyst_engine.dealers import (
+    _dealer_domain, is_group_site_url,)
+from auto_analyst_engine.pages import (
+    normalize_report_frame, traffic_category, url_key,)
+from auto_analyst_engine.checker import (
+    check_universal_status,)
+from auto_analyst_engine.marketcheck import (
+    redact_secrets,)
+from auto_analyst_engine.facts import (
+    HE_MIN_GROUP_VIEWED, HE_MIN_LIFT_PTS, HE_MIN_SOLD_FOR_EXPORT, high_engagement_stats,
+    build_facts_json, facts_filename,)
+from auto_analyst_engine.scan import (
+    VisitsColumnNotFound, prepare_page_visits, run_scan,)
 
 # --- CONFIGURATION & CUSTOM CSS ---
 st.set_page_config(page_title="Auto-Sales Intelligence Agent", layout="wide")
@@ -407,143 +431,6 @@ TIER_ORDER = ["Budget (<$30k)", "Core ($30k-$60k)", "Premium ($60k+)"]
 TIER_COLORS = {"Budget (<$30k)": PREMION_GREEN, "Core ($30k-$60k)": PREMION_ORANGE,
                "Premium ($60k+)": PREMION_PERIWINKLE}
 
-# Trim/drivetrain tokens used to roll vehicle names up to Make + Model for the
-# aggregated "Top Sold/Missed Models" views. Detail tables keep the full name.
-TRIM_TOKENS = {
-    'lt', 'ltz', 'ls', 'rs', 'ss', 'rst', 'z71', 'zr2', 'premier', 'custom',
-    'high', 'denali', 'elevation', 'slt', 'sle', 'at4', 'pro', 'limited',
-    'laramie', 'big', 'horn', 'tradesman', 'rebel', 'trx', 'sport', 'touring',
-    'ex', 'lx', 'se', 'sel', 'sv', 'sl', 's', 'xle', 'xse', 'sr', 'sr5', 'trd',
-    'platinum', 'lariat', 'xlt', 'xl', 'king', 'ranch', 'raptor', 'tremor',
-    'wildtrak', 'badlands', 'willys', 'rubicon', 'sahara', 'overland',
-    'summit', 'trailhawk', 'latitude', 'altitude', 'fwd', 'awd', 'rwd', '4wd',
-    '4x4', '4x2', '2wd', 'front', 'rear', 'four', 'all', 'wheel', 'drive',
-    'quad', 'crew', 'double', 'extended', 'regular', 'cab', 'ultimate',
-    'reserve', 'signature', 'premium', 'work', 'truck', 'trail', 'boss',
-    'activ', 'redline', 'midnight', 'north', 'edition', 'hybrid', 'plug-in',
-    'phev', 'ev', 'diesel', 'turbo', 'plus', 'select', 'preferred', 'essence',
-    'avenir', 'st', 'st-line', 'titanium', 'calligraphy', 'ultimate,',
-}
-
-# Dealer listing text that rides along in VDP URLs - not part of the model.
-LISTING_TOKENS = {
-    'clean', 'one', 'owner', 'carfax', 'certified', 'cpo', 'well', 'maintained',
-    'pkg', 'package', 'heated', 'cooled', 'remote', 'start', 'camera', 'nav',
-    'navigation', 'moonroof', 'sunroof', 'pano', 'panoramic', 'leather', 'blis',
-    'sync', 'power', 'liftgate', 'bluecruise', 'co', 'pilot360', 'wireless',
-    'carplay', 'hud', 'driver', 'assist', 'lkas', 'fordpass', 'exterior', 'upgrade',
-    'recaro', 'seats', 'speakers', 'tech', 'technology', 'confidence', 'captains',
-    'bench', 'row', '2nd', '3rd', 'passenger', 'dual', 'motor', 'long', 'range',
-    'base', 'cargo', 'van', 'wb', 'medium', 'roof', 'ultra', 'dark', 'theme',
-    'perform', 'performance', 'prestige', 'quattro', 'xdrive', 'sdrive', '4matic',
-    'premiere', 'black', 'label', 'diamond', 'sasquatch', 'active', 'stx', 'lobo',
-    'luxe', 'le', 'speed', 'dsg', 'hp', 'loaded', 'warranty', 'special', 'ii',
-    'iii', 'hg', 'w', 'with', 'and', 'only', 'miles', 'low_miles',
-    'xlstx', 'hse', 'autobiography', 'dynamic', 'awd4', 'hybrid4',
-    'outer', 'banks', 'gt', 'ecoboost', 'stingray', '1lt', '2lt', '3lt', '1lz', '2lz',
-    '3lz', 'wt', 'xg', 'luxury', 'rf', 'grand', 'hatchback', 'sportback', 'standard',
-    'sterling', 'val', 'pure', 'blind', 'spot', 'warning', 'recharge', 'electr',
-    'electric', 'momentum', 'advanced', 'advance', 'spec', 'plug', 'exposed', 'carbon',
-    'fiber', 'glass', 'trim', 'level', 'guide', 't6', 't5', 't8', '2dr', '4dr', 'cpe',
-    'research', 'researchl', '2rs', '1rs',
-    'serving', 'owings', 'mills', 'i', 'force', 'scat', 'pack', 'rt', 'full', 'time',
-    'engage', '4orce', 'free', 'wheeling', 'bend', 'laredo', 'at4x', 'dump', 'body',
-    'box', 'srw', 'drw', 'chassis', 'service', 'levan', 'by', 'iconic', 'signature',
-    'john', 'works', 'all4', 'line', 'upfit', 'stake', 'bed', 'flatbed', 'utility_body',
-    'plaid', 'cta', 'mdl', 'ellicott', 'city', 'check', 'availability',
-}
-LISTING_PATTERNS = (
-    re.compile(r'^\d{5,}$'),            # stock / ID numbers
-    re.compile(r'^\d+wt$'),             # 1WT / 2WT
-    re.compile(r'^\d{2}[tl]$'),         # 20T, 30L engines
-    re.compile(r'^v\d{1,2}$'),          # V6 / V8
-    re.compile(r'^b\d$'),               # Volvo B5/B6 powertrains
-    re.compile(r'.*pkg.*'),              # PKG360, LOBOPKG
-    re.compile(r'^[sx]drive\d*[a-z]?$'),  # BMW xDrive40i
-)
-# Model names that contain a word normally treated as a trim; keep them whole.
-MULTIWORD_MODELS = [
-    'LOW CAB FORWARD', 'GRAND WAGONEER', 'GRAND CHEROKEE', 'SANTA FE', 'SANTA CRUZ',
-    'RANGE ROVER SPORT', 'RANGE ROVER EVOQUE', 'RANGE ROVER VELAR', 'RANGE ROVER',
-    'TRANSIT CONNECT', 'E TRANSIT', 'MUSTANG MACH E', 'BRONCO SPORT', 'CROWN VICTORIA',
-    'EXPRESS CUTAWAY', 'GRAND CARAVAN', 'TOWN COUNTRY', 'GRAND HIGHLANDER',
-]
-
-def decode_vehicle_text(text):
-    """URL-decode a vehicle name ('F%2B150' -> 'F 150', 'SANTA%2BFE' -> 'SANTA FE')."""
-    t = unquote(str(text or ''))
-    # Some sites drop the '%' from encoded characters: "F20150" (= "F%20150")
-    # and "F2B150" (= "F%2B150") are an F-150.
-    t = re.sub(r'(?i)\b(F)(?:20|2B)([1-7]50)', r'\1 \2', t)
-    t = t.replace('+', ' ').replace('_', ' ')
-    return re.sub(r'\s+', ' ', t).strip()
-
-def _is_listing_token(tok):
-    t = tok.lower().strip('.,')
-    return t in LISTING_TOKENS or any(p.match(t) for p in LISTING_PATTERNS)
-
-def normalize_model(name):
-    """'2025 Chevrolet Silverado 1500 Rst Four Wheel...' -> 'Chevrolet Silverado 1500'.
-    Also URL-decodes, and drops dealer listing text (stock numbers, 'Clean One
-    Owner', package/feature lists) so variants merge into the base model."""
-    s = re.sub(r'^\d{4}\s+', '', decode_vehicle_text(name)).strip()
-    s = re.sub(r'[^\w\s\-\.]', ' ', s)          # stray symbols left by decoding
-    s = re.sub(r'\s+', ' ', s).strip()
-    s = re.sub(r'(?i)\bR T\b', 'RT', s)                    # Charger R/T
-    s = re.sub(r'(?i)\bSuper Duty (?=[FE][ -]?\d)', '', s)  # "Super Duty F 350" -> "F 350"
-    tokens = s.split()
-    # "F 250 F 250" / "4Runner ... 4Runner": drop a repeated model token run
-    dedup = []
-    for t in tokens:
-        if dedup and t.lower() == dedup[-1].lower():
-            continue
-        dedup.append(t)
-    tokens = dedup
-    # Protect multi-word model names ("Low Cab Forward") from trim truncation.
-    up = ' '.join(tokens).upper().replace('-', ' ')
-    make_len = 1
-    for mw in MULTIWORD_MAKES:                     # "Land Rover", "Mercedes Benz"
-        if up == mw or up.startswith(mw + ' '):
-            make_len = len(mw.split())
-            break
-    protect = make_len
-    up_rest = ' '.join(tokens[make_len:]).upper()
-    for mm in MULTIWORD_MODELS:
-        if up_rest == mm or up_rest.startswith(mm + ' '):
-            protect = make_len + len(mm.split())
-            break
-    # Letter-code model names that collide with trim words: Lexus LX/LS/ES,
-    # Mercedes "S Class", Acura/Infiniti/Genesis codes.
-    if len(tokens) > make_len:
-        first = tokens[make_len]
-        nxt = tokens[make_len + 1].lower() if len(tokens) > make_len + 1 else ''
-        code_make = up.split(' ')[0] in ('LEXUS', 'ACURA', 'INFINITI', 'GENESIS', 'CADILLAC', 'LINCOLN')
-        if nxt == 'class':
-            protect = max(protect, make_len + 2)
-        elif code_make and re.match(r'^[A-Za-z]{2,3}$', first):
-            protect = max(protect, make_len + 1)
-    keep = []
-    for i, t in enumerate(tokens):
-        if i >= max(make_len, protect) and (t.lower().strip('.,') in TRIM_TOKENS or _is_listing_token(t)):
-            break
-        if i >= make_len + 1 and re.match(r'^\d{5,}$', t):
-            break
-        keep.append(t)
-    # Model codes that collide with trim words ("Lexus LX 570"): keep the code
-    # when a number follows it. A bare trim with nothing after ("Lincoln
-    # Reserve") is not a model and is left out.
-    if len(keep) == make_len and len(tokens) > make_len + 1 \
-            and re.match(r'^\d{2,4}[a-zA-Z]{0,2}$', tokens[make_len + 1]) \
-            and not _is_listing_token(tokens[make_len]):
-        keep = tokens[:make_len + 2]
-    while len(keep) > 2 and keep[-1].upper() == 'A':
-        keep = keep[:-1]                           # "MDX A" (from "A-Spec")
-    if len(keep) > 2 and keep[-1].lower() == 'series' and not keep[-2].isdigit():
-        keep = keep[:-1]                           # "Grand Wagoneer Series II"
-    # BMW "3 Series 330i" -> "3 Series"
-    if len(keep) >= 4 and keep[2].lower() == 'series' and keep[1].isdigit():  # BMW
-        keep = keep[:3]
-    return ' '.join(keep) if keep else s
 
 
 def clean_report_title(report_id):
@@ -815,81 +702,6 @@ def build_group_chart_images(dealer_group, top_n=10):
     return images
 
 # --- HIGH-ENGAGEMENT SALES (the T+ campaign-visit subset) ---
-# The full report stays the primary view; vehicles that drew T+ campaign visits
-# are layered on top as a conservative, complementary subset. Honesty guards:
-#  - a look-to-book comparison is only drawn when both sides have enough viewed
-#    vehicles, and only exported when the lift is real and holds like-for-like
-#    (a lift that comes purely from the new/used mix is not shown to clients)
-#  - exports skip the subset entirely when too few vehicles clear the bar
-HE_MIN_GROUP_VIEWED = 20     # viewed vehicles needed on EACH side of a comparison
-HE_MIN_LIFT_PTS = 5.0        # look-to-book points the T+ group must lead by (all vehicles)
-HE_MIN_SOLD_FOR_EXPORT = 3   # fewer high-engagement sales than this -> exports skip it
-
-def high_engagement_stats(vdp_all, threshold):
-    """
-    Figures for the high-engagement subset of ALL viewed vehicles (vdp_all must
-    be unfiltered). Returns None when there is no subset to describe.
-    """
-    try:
-        t = int(threshold or 0)
-    except Exception:
-        return None
-    if t < 2 or vdp_all is None or vdp_all.empty:
-        return None
-    vis = pd.to_numeric(vdp_all['Attributed Unique Visitors'], errors='coerce').fillna(0)
-    sold = vdp_all['Is Sold'].astype(bool)
-    hi = vis >= t
-    val = pd.to_numeric(vdp_all['Est. Value'], errors='coerce').fillna(0)
-    total_v, total_s = int(len(vdp_all)), int(sold.sum())
-    hv, hs = int(hi.sum()), int((hi & sold).sum())
-    lv, ls = total_v - hv, total_s - hs
-    pct = lambda s, v: round(s / v * 100, 1) if v else None
-    he = {
-        'threshold': t,
-        'total_viewed': total_v, 'total_sold': total_s,
-        'viewed': hv, 'sold': hs, 'ltb': pct(hs, hv),
-        'lo_viewed': lv, 'lo_sold': ls, 'lo_ltb': pct(ls, lv),
-        'value_sold': float(val[hi & sold].sum()),
-        'value_viewed': float(val[hi].sum()),
-        'sold_share_pct': pct(hs, total_s),
-    }
-    he['lift_pts'] = (round(he['ltb'] - he['lo_ltb'], 1)
-                      if he['ltb'] is not None and he['lo_ltb'] is not None else None)
-    he_sold_rows = vdp_all[hi & sold]
-    _hv_sold = vis[hi & sold]
-    he['avg_visits_sold'] = round(float(_hv_sold.mean()), 1) if len(_hv_sold) else None
-    he['sold_type_counts'] = {str(k): int(v) for k, v in he_sold_rows['Type'].value_counts().items()}
-    _all_sold_rows = vdp_all[sold]
-    he['all_type_counts'] = {str(k): int(v) for k, v in _all_sold_rows['Type'].value_counts().items()}
-    he['all_tier_counts'] = {str(k): int(v) for k, v in _all_sold_rows['Price Tier'].value_counts().items()}
-    he['sold_tier_counts'] = {str(k): int(v) for k, v in he_sold_rows['Price Tier'].value_counts().items()}
-
-    # Comparison clusters: all vehicles, then like-for-like by condition.
-    groups = []
-    for label, mask in (("All viewed vehicles", pd.Series(True, index=vdp_all.index)),
-                        ("New vehicles only", vdp_all['Type'] == 'New'),
-                        ("Used vehicles only", vdp_all['Type'] == 'Used')):
-        g_hv, g_hs = int((mask & hi).sum()), int((mask & hi & sold).sum())
-        g_lv, g_ls = int((mask & ~hi).sum()), int((mask & ~hi & sold).sum())
-        if g_hv < HE_MIN_GROUP_VIEWED or g_lv < HE_MIN_GROUP_VIEWED:
-            continue
-        if label != "All viewed vehicles" and g_hv == hv and g_lv == lv:
-            continue                          # single-condition store: same as "All"
-        groups.append({'label': label, 'hi_viewed': g_hv, 'hi_sold': g_hs, 'hi_ltb': pct(g_hs, g_hv),
-                       'lo_viewed': g_lv, 'lo_sold': g_ls, 'lo_ltb': pct(g_ls, g_lv),
-                       'lift_pts': round(pct(g_hs, g_hv) - pct(g_ls, g_lv), 1)})
-    he['groups'] = groups
-    # The all-vehicles comparison regardless of sample size (dashboard only).
-    he['all_group'] = ({'label': "All viewed vehicles", 'hi_viewed': hv, 'hi_sold': hs,
-                        'hi_ltb': he['ltb'], 'lo_viewed': lv, 'lo_sold': ls,
-                        'lo_ltb': he['lo_ltb'], 'lift_pts': he['lift_pts']}
-                       if hv and lv else None)
-    all_g = next((g for g in groups if g['label'] == "All viewed vehicles"), None)
-    he['comparison_ok'] = bool(
-        all_g and all_g['lift_pts'] >= HE_MIN_LIFT_PTS
-        and all(g['lift_pts'] > 0 for g in groups))
-    he['export_ok'] = hs >= HE_MIN_SOLD_FOR_EXPORT
-    return he
 
 def he_comparison_reason(he):
     """Plain-English reason the look-to-book comparison is held back from exports."""
@@ -1156,14 +968,6 @@ def build_kpi_band_image(metrics):
     except Exception:
         return None
 
-# Working benchmark: on average a vehicle draws at least this many qualified
-# (attributed) VDP visitors before it sells. Used to flag the sold vehicles
-# where campaign influence is most likely.
-INFLUENCE_BENCHMARK_VISITS = 30
-# High-influence bar: half the typical visits-to-sell. A sold vehicle with at
-# least this many campaign visits had our campaign supply at least half of its
-# typical demand — the sales we most likely influenced. Tune here only.
-INFLUENCE_THRESHOLD_VISITS = INFLUENCE_BENCHMARK_VISITS // 2
 
 # One client-facing glossary, used by both the PDF and the PowerPoint so the
 # wording can't drift. Positioning rule: we INFLUENCE these sales (qualified
@@ -1222,480 +1026,6 @@ def client_glossary(he=None, lookback=False):
         items.insert(idx + 1, entry)
     return items
 
-FACTS_SCHEMA_VERSION = 2
-APP_BUILD = "2026.10.26"   # bump on release; surfaced in the facts export
-
-# Makes whose names are more than one word, so "make" can be split off the
-# front of a normalized vehicle name correctly.
-MULTIWORD_MAKES = [
-    "MERCEDES BENZ", "LAND ROVER", "ALFA ROMEO", "ASTON MARTIN", "ROLLS ROYCE",
-    "GENERAL MOTORS",
-]
-
-# Raw-slug make spellings -> the canonical form used for cross-source matching.
-MAKE_ALIASES = {
-    "MERCEDES BENZ": "MERCEDES-BENZ",
-    "LAND ROVER": "LAND ROVER",
-    "ALFA ROMEO": "ALFA ROMEO",
-    "ROLLS ROYCE": "ROLLS-ROYCE",
-    "ASTON MARTIN": "ASTON MARTIN",
-    "CHEVY": "CHEVROLET",
-    "VW": "VOLKSWAGEN",
-    "MAZDA": "MAZDA",
-    "GMC": "GMC",
-    "BMW": "BMW",
-}
-
-def canonical_model(model_text):
-    """
-    Canonical model string for matching against Polk registrations and website
-    page names: uppercase, single-spaced, and short alpha+numeric series
-    hyphenated the way the industry writes them ("F 150" -> "F-150",
-    "CX 5" -> "CX-5"). Longer words keep their space ("MODEL 3" stays).
-    """
-    s = re.sub(r'\s+', ' ', str(model_text or "")).strip().upper()
-    if not s:
-        return None
-    s = re.sub(r'\b([A-Z]{1,2}) (\d{2,4}[A-Z]{0,2})\b', r'\1-\2', s)
-    s = re.sub(r'\b([A-Z]{2}) (\d)\b', r'\1-\2', s)            # CX 5 -> CX-5
-    s = re.sub(r'\b(CR|HR|BR|GR) ([A-Z])\b', r'\1-\2', s)        # CR V -> CR-V
-    s = re.sub(r'\b([FE])(\d{3})(SD)?\b', r'\1-\2', s)     # F150 / F250SD -> F-150 / F-250
-    s = re.sub(r'\b([FE]-\d{3}) SUPER DUTY\b', r'\1', s)  # F-250 SUPER DUTY -> F-250
-    s = re.sub(r'\bSUPER DUTY ([FE]-\d{3})\b', r'\1', s)
-    s = re.sub(r'\b(F-\d{3})SD\b', r'\1', s)          # F-250SD -> F-250 (all Super Duty)
-    s = re.sub(r'\b(\d{4})HD\b', r'\1 HD', s)          # SILVERADO 2500HD -> 2500 HD
-    s = re.sub(r'\b(\S+)(?: \1\b)+', r'\1', s)            # "F-250 F-250" -> "F-250"
-    s = re.sub(r'\bF-(\d{3}) SD\b', r'F-\1', s)
-    if not re.search(r'[A-Z0-9]', s.replace('-', '')):
-        return None                                    # e.g. "MAZDA %2B" -> no model
-    return s
-
-def split_make_model(vehicle_name):
-    """
-    ('FORD', 'F-150', 'Ford F 150 Lariat 4Wd') from a report vehicle name.
-    Uses normalize_model first so trims/drivetrain are already stripped.
-    Returns (make, model, raw_normalized) with None where unknown.
-    """
-    raw = normalize_model(vehicle_name)
-    up = re.sub(r'\s+', ' ', str(raw or "")).strip().upper()
-    if not up:
-        return (None, None, None)
-    make = None
-    for mw in MULTIWORD_MAKES:
-        if up.startswith(mw + " ") or up == mw:
-            make = mw
-            up = up[len(mw):].strip()
-            break
-    if make is None:
-        parts = up.split(" ", 1)
-        make = parts[0]
-        up = parts[1] if len(parts) > 1 else ""
-    make = MAKE_ALIASES.get(make, make)
-    return (make or None, canonical_model(up), raw or None)
-
-def display_model_name(vehicle_name):
-    """Make + model for the aggregated model tables (dashboard, deck, PDF),
-    from the same merge as the facts JSON: 'Ford F-250', 'Mercedes-Benz GLC 300',
-    'Honda CR-V'. None when no real model decodes (row is left out)."""
-    mk, md, _raw = split_make_model(vehicle_name)
-    if not mk or not md:
-        return None
-    def _fmt(tok):
-        if any(c.isdigit() for c in tok) or '-' in tok or len(tok) <= 3:
-            return tok.upper()
-        return tok.title()
-    make = mk.title() if len(mk) > 3 else mk.upper()
-    return f"{make} {' '.join(_fmt(t) for t in md.split())}"
-
-def _num(v):
-    """Plain JSON number, or None. Never returns 0 for missing input."""
-    try:
-        if v is None:
-            return None
-        f = float(v)
-        if f != f:      # NaN
-            return None
-        return int(f) if float(f).is_integer() else round(f, 2)
-    except Exception:
-        return None
-
-def _slug(text):
-    return re.sub(r'[^A-Za-z0-9]+', '-', str(text or "report")).strip('-').lower() or "report"
-
-def _he_facts(scope_vdp, threshold):
-    """high_engagement block: the T+ campaign-visit subset of the viewed
-    vehicles, with the below-threshold group for comparison. Counts of 0 are
-    measured findings and are emitted; rates with no denominator are omitted."""
-    he = high_engagement_stats(scope_vdp, threshold)
-    if not he:
-        return None
-    blk = {
-        'threshold_visits': he['threshold'],
-        'viewed': he['viewed'],
-        'sold': he['sold'],
-        'look_to_book_pct': he['ltb'],
-        'est_value_sold': _num(he['value_sold']) if he['sold'] else None,
-        'est_value_viewed': _num(he['value_viewed']) if he['viewed'] else None,
-        'share_of_sold_pct': he['sold_share_pct'],
-        'avg_visits_per_sale': he.get('avg_visits_sold'),
-        'below_threshold': {k: v for k, v in {
-            'viewed': he['lo_viewed'], 'sold': he['lo_sold'],
-            'look_to_book_pct': he['lo_ltb']}.items() if v is not None},
-        'lift_pts': he['lift_pts'],
-        # True only when the comparison is big enough on both sides, the T+
-        # group leads by HE_MIN_LIFT_PTS, and it holds within New and Used.
-        'comparison_holds': he['comparison_ok'],
-        'min_group_viewed': HE_MIN_GROUP_VIEWED,
-    }
-    vis = pd.to_numeric(scope_vdp['Attributed Unique Visitors'], errors='coerce').fillna(0)
-    sold = scope_vdp['Is Sold'].astype(bool)
-    hi = vis >= he['threshold']
-    conds = []
-    for cond in ('New', 'Used'):
-        m = scope_vdp['Type'] == cond
-        hv, hs = int((m & hi).sum()), int((m & hi & sold).sum())
-        lv, ls = int((m & ~hi).sum()), int((m & ~hi & sold).sum())
-        if not (hv or lv):
-            continue
-        row = {'condition': cond.upper(), 'viewed': hv, 'sold': hs,
-               'look_to_book_pct': round(hs / hv * 100, 1) if hv else None,
-               'below_viewed': lv, 'below_sold': ls,
-               'below_look_to_book_pct': round(ls / lv * 100, 1) if lv else None}
-        conds.append({k: v for k, v in row.items() if v is not None})
-    blk['by_condition'] = conds or None
-    tiers = he.get('sold_tier_counts') or {}
-    blk['sold_by_price_tier'] = [
-        {'tier': _slug(k).upper().replace('-', '_'), 'label': k, 'count': v}
-        for k, v in tiers.items()] or None
-    return {k: v for k, v in blk.items() if v is not None}
-
-def _facts_block(scope_df, scope_vdp, scope_sold, scope_missed, he_threshold=None):
-    """
-    The metrics block for one scope (a single site, or the whole group).
-    Every figure here is computed from the same frames that feed the deck.
-    Missing data is None or an omitted key — never 0.
-    """
-    block = {}
-    shopped = len(scope_vdp)
-    sold_n = len(scope_sold)
-    block['vehicles_shopped'] = shopped if shopped else None
-    block['vehicles_sold'] = sold_n if sold_n else None
-    block['look_to_book_pct'] = round(sold_n / shopped * 100, 1) if shopped else None
-
-    for label, cond in (('new', 'New'), ('used', 'Used')):
-        pool = scope_vdp[scope_vdp['Type'] == cond]
-        hit = scope_sold[scope_sold['Type'] == cond]
-        block[f'look_to_book_pct_{label}'] = (round(len(hit) / len(pool) * 100, 1)
-                                              if len(pool) else None)
-        block[f'vehicles_sold_{label}'] = len(hit) if len(hit) else None
-
-    # New vs Used sell-through gap, for the report builder to state in prose.
-    # Signed percentage POINTS (used minus new); only when both sides exist.
-    _n, _u = block.get('look_to_book_pct_new'), block.get('look_to_book_pct_used')
-    if _n is not None and _u is not None:
-        block['look_to_book_gap_pts'] = round(_u - _n, 1)
-        block['faster_condition'] = ('USED' if _u - _n >= 1.0 else
-                                     'NEW' if _n - _u >= 1.0 else 'EVEN')
-        # Same value, clearer name: look-to-book is a sell-through share, not a
-        # time measure. faster_condition is kept for older readers.
-        block['higher_sell_through_condition'] = block['faster_condition']
-    block['est_revenue_sold'] = _num(scope_sold['Est. Value'].sum()) if sold_n else None
-    block['est_pipeline_value'] = _num(scope_vdp['Est. Value'].sum()) if shopped else None
-    # v2: the part of the shopped value still listed for sale. Unconfirmed
-    # vehicles are excluded — we don't know they're still on the lot.
-    _still_listed = scope_vdp[scope_vdp['Sold_Status'].astype(str) == 'Available']
-    block['est_unsold_value'] = (_num(_still_listed['Est. Value'].sum())
-                                 if len(_still_listed) else None)
-    block['avg_sold_price_est'] = _num(scope_sold['Est. Value'].mean()) if sold_n else None
-    # days_on_lot / body_style are not computed by this app -> intentionally absent
-
-    visits = _num(scope_df['Attributed Unique Visitors'].sum())
-    block['visits_total'] = visits if visits else None
-
-    if sold_n:
-        makes = {}
-        models = {}
-        for _, r in scope_sold.iterrows():
-            mk, md, raw = split_make_model(r.get('Vehicle Name'))
-            if mk:
-                makes[mk] = makes.get(mk, 0) + 1
-            if mk and md:
-                key = (mk, md)
-                ent = models.setdefault(key, {'count': 0, 'raw': raw})
-                ent['count'] += 1
-        block['sold_by_make'] = [{'make': k, 'count': v}
-                                 for k, v in sorted(makes.items(), key=lambda kv: -kv[1])] or None
-        rows = []
-        for (mk, md), ent in sorted(models.items(), key=lambda kv: -kv[1]['count']):
-            row = {'make': mk, 'model': md, 'label': f"{mk} {md}", 'count': ent['count']}
-            if ent['raw'] and ent['raw'].upper() != f"{mk} {md}":
-                row['raw_name'] = ent['raw']
-            rows.append(row)
-        block['sold_by_make_model'] = rows or None
-        block['top_sellers'] = rows[:5] or None
-
-        tiers = scope_sold['Price Tier'].value_counts()
-        block['sold_by_price_tier'] = [
-            {'tier': _slug(k).upper().replace('-', '_'), 'label': str(k), 'count': int(v)}
-            for k, v in tiers.items()] or None
-    else:
-        block['sold_by_make'] = None
-        block['sold_by_make_model'] = None
-        block['top_sellers'] = None
-        block['sold_by_price_tier'] = None
-
-    # ---- v2: what the audience SHOPPED (not just what sold) ----
-    if shopped:
-        tiers_all = scope_vdp['Price Tier'].fillna('Unknown').astype(str).value_counts()
-        block['shopped_by_price_tier'] = [
-            {'tier': _slug(k).upper().replace('-', '_'), 'label': str(k), 'count': int(v)}
-            for k, v in tiers_all.items()] or None
-        shop_models = {}
-        for _, r in scope_vdp.iterrows():
-            mk, md, raw = split_make_model(r.get('Vehicle Name'))
-            if mk and md:
-                ent = shop_models.setdefault((mk, md), {'count': 0, 'raw': raw})
-                ent['count'] += 1
-        rows_s = []
-        for (mk, md), ent in sorted(shop_models.items(), key=lambda kv: -kv[1]['count']):
-            row = {'make': mk, 'model': md, 'label': f"{mk} {md}", 'count': ent['count']}
-            if ent['raw'] and ent['raw'].upper() != f"{mk} {md}":
-                row['raw_name'] = ent['raw']
-            rows_s.append(row)
-        block['shopped_by_make_model'] = rows_s or None
-
-    # ---- v2: look-to-book by attributed-visit band (JSON only, no display) ----
-    # Tests over time whether more campaign visits go with faster selling. Same
-    # definition as the headline LTB: sold / all viewed vehicles in the band.
-    # Empty bands are omitted, never reported as 0.
-    if shopped:
-        _vis = pd.to_numeric(scope_vdp['Attributed Unique Visitors'], errors='coerce')
-        _is_sold = scope_vdp['Is Sold'].astype(bool)
-        _bands = []
-        for _label, _lo, _hi in (("1", 1, 1), ("2-4", 2, 4), ("5-9", 5, 9), ("10+", 10, None)):
-            _m = (_vis >= _lo) & ((_vis <= _hi) if _hi is not None else True)
-            _n = int(_m.sum())
-            if not _n:
-                continue
-            _s = int((_m & _is_sold).sum())
-            _row = {'band': _label, 'min_visits': _lo, 'viewed': _n, 'sold': _s,
-                    'look_to_book_pct': round(_s / _n * 100, 1)}
-            if _hi is not None:
-                _row['max_visits'] = _hi
-            _bands.append(_row)
-        block['look_to_book_by_visit_band'] = _bands or None
-
-    # ---- v2: influence evidence on the sold units ----
-    if sold_n:
-        sv = pd.to_numeric(scope_sold['Attributed Unique Visitors'], errors='coerce').dropna()
-        # A measured count: 0 here means "no sold vehicle reached the benchmark",
-        # which is a real finding, so it's emitted rather than omitted.
-        block['sold_above_benchmark'] = int((sv >= INFLUENCE_BENCHMARK_VISITS).sum())
-        # High-influence: at least half the typical visits-to-sell came from us.
-        block['sold_high_influence'] = int((sv >= INFLUENCE_THRESHOLD_VISITS).sum())
-        if len(sv):
-            block['sold_visits_distribution'] = {
-                'min': _num(sv.min()), 'median': _num(sv.median()), 'max': _num(sv.max())}
-        top = scope_sold.assign(_v=pd.to_numeric(scope_sold['Attributed Unique Visitors'],
-                                                 errors='coerce')).sort_values('_v', ascending=False).head(10)
-        units = []
-        for _, r in top.iterrows():
-            mk, md, raw = split_make_model(r.get('Vehicle Name'))
-            u = {'make': mk, 'model': md,
-                 'label': f"{mk} {md}" if mk and md else (raw or None),
-                 'attributed_visits': _num(r.get('Attributed Unique Visitors')),
-                 'est_value': _num(r.get('Est. Value'))}
-            vin = str(r.get('VIN') or '').strip()
-            if vin and vin.upper() not in ('N/A', 'NAN'):
-                u['vin'] = vin
-            units.append({k: v for k, v in u.items() if v is not None})
-        block['top_sold_units'] = units or None
-
-    # Status of the shopped vehicles only — NOT the dealer's full inventory.
-    statuses = scope_vdp['Sold_Status'].astype(str)
-    avail = int((statuses == 'Available').sum())
-    unver = int(statuses.str.startswith('ERROR').sum())
-    block['shopped_vehicle_status'] = {
-        'available': avail or None,
-        'sold': sold_n or None,
-        'unverified': unver or None,
-    } if shopped else None
-
-    traffic = (scope_df.groupby(traffic_category(scope_df))['Attributed Unique Visitors'].sum()
-               .sort_values(ascending=False))
-    block['traffic_mix'] = [
-        {'category': _slug(k).upper().replace('-', '_'), 'label': str(k), 'visits': int(v)}
-        for k, v in traffic.items() if int(v) > 0] or None
-
-    if scope_missed is not None and not scope_missed.empty:
-        veh = []
-        for _, r in scope_missed.iterrows():
-            mk, md, raw = split_make_model(r.get('Vehicle Name'))
-            av = _num(r.get('Attributed Unique Visitors'))
-            item = {'make': mk, 'model': md,
-                    'label': f"{mk} {md}" if mk and md else (raw or None),
-                    'visits': av,               # v1 name, kept for v1 readers
-                    'attributed_visits': av,
-                    'est_value': _num(r.get('Est. Value'))}
-            vin = str(r.get('VIN') or '').strip()
-            if vin and vin.upper() not in ('N/A', 'NAN'):
-                item['vin'] = vin
-            veh.append({k: v for k, v in item.items() if v is not None})
-        block['missed_opportunities'] = {'count': len(veh), 'vehicles': veh}
-    else:
-        block['missed_opportunities'] = None
-
-    if he_threshold and shopped:
-        block['high_engagement'] = _he_facts(scope_vdp, he_threshold)
-
-    return {k: v for k, v in block.items() if v is not None}
-
-def _site_data_status(site_rows):
-    """data_status for one site:
-      'ok'            - vehicle pages were viewed and checked
-      'no_vehicle_data' - campaign traffic reached the site, but only non-vehicle
-                        pages (homepage, service, staff...), so there is no
-                        inventory to report; traffic_mix/visits_total still apply
-      'no_data'       - no campaign traffic rows at all"""
-    if site_rows is None or site_rows.empty:
-        return {'data_status': 'no_data',
-                'data_note': 'No campaign traffic to this site in the uploaded report.'}
-    n_vdp = int(site_rows['Category'].astype(str).str.contains('VDP', na=False).sum())
-    if n_vdp == 0:
-        visits = int(pd.to_numeric(site_rows['Attributed Unique Visitors'], errors='coerce').fillna(0).sum())
-        cats = ', '.join(sorted(set(site_rows['Category'].astype(str).str.lower())))
-        return {'data_status': 'no_vehicle_data',
-                'data_note': f"{visits} campaign visits, all to non-vehicle pages ({cats}); "
-                             f"no vehicle detail pages were viewed, so there is no inventory to report."}
-    return {'data_status': 'ok'}
-
-def build_facts_json(df, vdp_df, sold_df, missed_df, metrics, report_id,
-                     dealer_group=None, report_ctx=None, report_month=None):
-    """
-    Machine-readable facts export: the same figures the deck presents, as data.
-    Built from the frames that feed the charts and tables, so the file cannot
-    disagree with the deck. Numbers and labels only — no narrative.
-    """
-    report_ctx = report_ctx or {}
-    try:
-        scan_dt = datetime.datetime.now(pytz.timezone("US/Eastern"))
-    except Exception:
-        scan_dt = datetime.datetime.now()
-
-    # analysis_period is REQUIRED: the report builder aligns this file against
-    # the website attribution and Polk periods, and a facts file without it
-    # cannot be safely combined. No report month -> no facts file.
-    rm = report_month if report_month is not None else st.session_state.get('report_month_sel')
-    if not rm:
-        return None
-    y, mo = int(rm[0]), int(rm[1])
-    start = datetime.date(y, mo, 1)
-    nxt = datetime.date(y + (mo == 12), (mo % 12) + 1, 1)
-    period = {
-        'start': start.isoformat(),
-        'end': (nxt - datetime.timedelta(days=1)).isoformat(),
-        'source': 'rep_entered_report_month',
-    }
-
-    sites = []
-    for dealer in sorted(df['Dealer'].dropna().unique()):
-        d_rows = df[df['Dealer'] == dealer]
-        # The dealer's own site = its most common domain (a car re-credited to
-        # this store from the group site must not make the group's domain look
-        # like the store's).
-        domain = None
-        try:
-            _doms = d_rows['Page Url'].map(_dealer_domain)
-            _doms = _doms[_doms.astype(bool)]
-            if not _doms.empty:
-                domain = _doms.value_counts().index[0]
-        except Exception:
-            domain = None
-        d_sold = sold_df[sold_df['Dealer'] == dealer] if not sold_df.empty else sold_df
-        brands = []
-        if not d_sold.empty:
-            seen = {}
-            for _, r in d_sold.iterrows():
-                mk, _md, _raw = split_make_model(r.get('Vehicle Name'))
-                if mk:
-                    seen[mk] = seen.get(mk, 0) + 1
-            brands = [m for m, _c in sorted(seen.items(), key=lambda kv: -kv[1])]
-        site = {'site_id': _slug(dealer), 'dealer_name': str(dealer)}
-        site.update(_site_data_status(d_rows))
-        if domain:
-            site['domain'] = domain
-            site['url'] = f"https://www.{domain}/"
-            site['is_group_site'] = bool(is_group_site_url(
-                f"https://{domain}/", df['Dealer'].nunique() > 1))
-        if brands:
-            # Derived from the makes actually sold in this report, not a
-            # franchise list the app holds.
-            site['brands_observed'] = brands
-        sites.append(site)
-
-    is_group = df['Dealer'].nunique() > 1
-    meta = {
-        'generated_at': scan_dt.isoformat(),
-        'app_build': APP_BUILD,
-        'report_id': str(report_id),
-        'is_group': bool(is_group),
-        'site_count': int(df['Dealer'].nunique()),
-        'inventory_scanned_at': scan_dt.date().isoformat(),
-        'analysis_period': period,
-        'vdp_visit_threshold': _num(metrics.get('min_visitors')),
-        # 'highlight': full report, T+ visit vehicles reported as a subset
-        #              (high_engagement blocks); 'filter': every figure is
-        #              already limited to vdp_visit_threshold+ vehicles.
-        'vdp_filter_mode': metrics.get('vdp_mode') or 'filter',
-        'high_engagement_threshold_visits': (_num(metrics.get('he_threshold'))
-                                             if metrics.get('vdp_mode') == 'highlight' else None),
-        'influence_benchmark_visits': INFLUENCE_BENCHMARK_VISITS,
-        'influence_threshold_visits': INFLUENCE_THRESHOLD_VISITS,
-    }
-    if is_group:
-        meta['group_name'] = str(report_id)
-    # lookback_days was removed: it is only inventory_scanned_at minus
-    # analysis_period.end, both already in meta.
-    meta = {k: v for k, v in meta.items() if v is not None}
-
-    _het = metrics.get('he_threshold') if metrics.get('vdp_mode') == 'highlight' else None
-    totals = _facts_block(df, vdp_df, sold_df, missed_df, he_threshold=_het)
-    uv = report_ctx.get('unique_visitors')
-    if uv:
-        totals['unique_visitors'] = int(uv)
-        if report_ctx.get('avg_pages'):
-            totals['avg_pages_per_visitor'] = float(report_ctx['avg_pages'])
-
-    facts = {
-        'schema_version': FACTS_SCHEMA_VERSION,
-        'meta': meta,
-        'sites': sites,
-        'totals': totals,
-    }
-
-    if is_group:
-        by_site = {}
-        for dealer in sorted(df['Dealer'].dropna().unique()):
-            s_df = df[df['Dealer'] == dealer]
-            s_vdp = vdp_df[vdp_df['Dealer'] == dealer]
-            s_sold = sold_df[sold_df['Dealer'] == dealer] if not sold_df.empty else sold_df
-            s_missed = (missed_df[missed_df['Dealer'] == dealer]
-                        if missed_df is not None and not missed_df.empty else None)
-            blk = _facts_block(s_df, s_vdp, s_sold, s_missed, he_threshold=_het)
-            # Every site gets an entry: a site with no vehicle pages is marked,
-            # never left as a near-empty block the reader has to interpret.
-            blk.update(_site_data_status(s_df))
-            by_site[_slug(dealer)] = blk
-        if by_site:
-            facts['by_site'] = by_site
-
-    return facts
-
-def facts_filename(report_id, facts):
-    period = (facts.get('meta') or {}).get('analysis_period') or {}
-    start = period.get('start') or (facts.get('meta') or {}).get('inventory_scanned_at')
-    end = period.get('end') or (facts.get('meta') or {}).get('inventory_scanned_at')
-    return f"{_slug(report_id)}_{start}_{end}_facts.json"
 
 def build_pptx_report(df, sold_df, metrics, chart_images, report_title,
                       missed_df=None, dealer_group=None,
@@ -2585,552 +1915,6 @@ def create_pdf_report(df, sold_df, metrics, missed_df, include_missed, dealer_gr
     pdf_out = pdf.output(dest='S')
     return pdf_out.encode('latin-1') if isinstance(pdf_out, str) else bytes(pdf_out)
 
-# --- THE VALUATION ENGINE ---
-def estimate_value(row):
-    name = str(row['Vehicle Name']).lower()
-    vehicle_type = str(row['Type']).lower()
-    MODEL_PRICES = {
-        'f-150': 60000, 'f 150': 60000, 'f150': 60000, 'super duty': 80000,
-        'ranger': 40000, 'maverick': 28000, 'bronco': 50000, 'explorer': 48000,
-        'expedition': 70000, 'edge': 40000, 'escape': 32000, 'mustang': 45000,
-        'mach-e': 55000, 'silverado': 55000, 'sierra': 62000, 'colorado': 38000,
-        'tahoe': 72000, 'suburban': 78000, 'yukon': 78000, 'escalade': 110000,
-        'corvette': 90000, 'camaro': 42000, 'blazer': 40000, 'equinox': 32000,
-        'traverse': 42000, 'malibu': 28000, 'grand cherokee': 55000, 'wagoneer': 80000,
-        'wrangler': 48000, 'gladiator': 50000, 'ram 1500': 60000, 'durango': 50000,
-        'charger': 40000, 'challenger': 45000, 'pacifica': 45000, 'compass': 30000,
-        'tundra': 58000, 'tacoma': 42000, '4runner': 50000, 'sequoia': 75000,
-        'highlander': 45000, 'rav4': 35000, 'camry': 30000, 'corolla': 25000,
-        'prius': 32000, 'sienna': 48000, 'pilot': 48000, 'passport': 42000,
-        'cr-v': 36000, 'odyssey': 45000, 'civic': 28000, 'accord': 32000,
-        '3 series': 50000, '5 series': 65000, 'x3': 55000, 'x5': 75000, 'x7': 90000,
-        'c-class': 52000, 'e-class': 70000, 'gle': 75000, 'gls': 95000,
-        'rx': 58000, 'nx': 48000, 'es': 48000, 'gx': 70000, 'lx': 100000,
-        'gv80': 70000, 'gv70': 55000, 'telluride': 48000, 'palisade': 50000,
-        'lyriq': 65000, 'optiq': 54000, 'ct4': 40000, 'ct5': 50000, 'xt4': 40000, 'xt5': 50000
-    }
-    BRAND_DEFAULTS = {
-        'cadillac': 65000, 'mercedes': 70000, 'bmw': 65000, 'audi': 60000,
-        'lexus': 60000, 'lincoln': 65000, 'land rover': 85000, 'porsche': 100000,
-        'ford': 45000, 'chevrolet': 40000, 'gmc': 55000, 'ram': 55000,
-        'jeep': 45000, 'dodge': 40000, 'toyota': 38000, 'honda': 35000,
-        'nissan': 32000, 'hyundai': 30000, 'kia': 30000, 'subaru': 32000,
-        'volkswagen': 32000, 'mazda': 32000, 'volvo': 55000
-    }
-    baseline = 35000
-    found_model = False
-    sorted_models = sorted(MODEL_PRICES.keys(), key=len, reverse=True)
-    for model in sorted_models:
-        if re.search(r'\b' + re.escape(model) + r'\b', name):
-            baseline = MODEL_PRICES[model]
-            found_model = True
-            break
-    if not found_model:
-        for brand, price in BRAND_DEFAULTS.items():
-            if brand in name:
-                baseline = price
-                break
-    if 'new' in vehicle_type:
-        return int(baseline)
-    
-    eastern = pytz.timezone('US/Eastern')
-    year_match = re.search(r'\d{4}', name)
-    year = int(year_match.group(0)) if year_match else 2025
-    current_year = datetime.datetime.now(eastern).year + 1
-    age = current_year - year
-    if age <= 0:
-        value = baseline
-    else:
-        value = baseline * 0.85
-        for _ in range(age - 1):
-            value = value * 0.90
-    return int(value)
-
-def get_price_tier(price):
-    if price < 30000: return "Budget (<$30k)"
-    if price < 60000: return "Core ($30k-$60k)"
-    return "Premium ($60k+)"
-
-# --- THE SCANNING HELPERS ---
-def get_year(url):
-    match = re.search(r'(?:^|[^0-9])((?:19|20)\d{2})(?:$|[^0-9])', str(url))
-    return match.group(1) if match else None
-
-# ISO 3779 VIN check-digit transliteration (position 9 validates the whole VIN).
-_VIN_TRANS = {**{str(d): d for d in range(10)},
-              **dict(zip("ABCDEFGHJKLMNPRSTUVWXYZ",
-                         [1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 7, 9, 2, 3, 4, 5, 6, 7, 8, 9]))}
-_VIN_WEIGHTS = [8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3, 2]
-
-def vin_check_digit_ok(vin):
-    """True if the VIN satisfies the North American check digit (position 9)."""
-    try:
-        vin = str(vin).upper()
-        if len(vin) != 17 or re.search(r'[IOQ]', vin):
-            return False
-        total = sum(_VIN_TRANS[c] * _VIN_WEIGHTS[i] for i, c in enumerate(vin))
-        rem = total % 11
-        return vin[8] == ("X" if rem == 10 else str(rem))
-    except Exception:
-        return False
-
-def is_plausible_vin(candidate):
-    """
-    Guards against 17-char slices of hex page IDs (some dealer platforms use
-    32-char GUIDs in VDP URLs, e.g. .../2024-Acura-MDX-Macon-0b4e...b630.htm).
-    Such a slice looks VIN-shaped but is not a VIN, and treating it as one
-    makes every vehicle look SOLD. Accept only if the candidate passes the
-    check digit, or contains a letter that hex IDs cannot have (G-Z except
-    I/O/Q). Real VINs satisfy at least one of these; GUID slices satisfy
-    neither.
-    """
-    c = str(candidate).upper()
-    if len(c) != 17 or re.search(r'[IOQ]', c) or not re.fullmatch(r'[A-HJ-NPR-Z0-9]{17}', c):
-        return False
-    if vin_check_digit_ok(c):
-        return True
-    return bool(re.search(r'[G-HJ-NP-Z]', c))   # non-hex letter => not a hex ID
-
-def extract_vin(url):
-    try:
-        path = urlparse(str(url)).path.upper().strip('/')
-        match = re.search(r'(?:^|[-/])([A-HJ-NPR-Z0-9]{17})(?:[-/\.]|$)', path)
-        if match and is_plausible_vin(match.group(1)):
-            return match.group(1)
-        # Fallback: only standalone 17-char tokens, and only if they look like
-        # real VINs. A slice out of a longer alphanumeric run (page GUID) is
-        # NOT a VIN — grabbing it would cause false "SOLD" results, so we
-        # return N/A and let the year-based logic handle it instead.
-        for token in re.split(r'[^A-HJ-NPR-Z0-9]+', path):
-            if len(token) == 17 and is_plausible_vin(token):
-                return token
-        return "N/A"
-    except:
-        return "N/A"
-
-def extract_type(url):
-    u = str(url).lower()
-    if 'used' in u and 'new' not in u: return 'Used'
-    if 'new' in u and 'used' not in u: return 'New'
-    if '/used' in u or '-used-' in u or '=used' in u or 'preowned' in u: return 'Used'
-    if '/new' in u or '-new-' in u or '=new' in u: return 'New'
-    return 'New' if re.search(r'202[5-7]', u) else 'Used'
-
-def smart_dealer_name(url, is_multi=False):
-    u = str(url).lower()
-    if not u.startswith('http'):
-        u = 'http://' + u
-    netloc = urlparse(u).netloc
-    netloc = re.sub(r'^(www\.|shop\.|inventory\.|cars\.)', '', netloc)
-    s = netloc.split('.')[0].replace('-', ' ')
-    
-    brands = ['honda', 'toyota', 'ford', 'chevrolet', 'chevy', 'nissan', 'jeep', 'chrysler', 'dodge', 'ram',
-              'hyundai', 'kia', 'vw', 'volkswagen', 'bmw', 'mercedes', 'audi', 'lexus', 'acura',
-              'infiniti', 'subaru', 'mazda', 'volvo', 'porsche', 'buick', 'gmc', 'cadillac', 'lincoln', 'mitsubishi']
-    
-    modifiers = ['of', 'auto', 'group', 'cars', 'motors', 'dealers', 'cares', 'center', 'city', 'town', 'resale', 'classic', 'one', 'mile', 'superstore']
-    
-    for mod in modifiers:
-        s = s.replace(mod, f" {mod} ")
-        
-    brands.sort(key=len, reverse=True)
-    has_brand = False
-    
-    for brand in brands:
-        if brand in s:
-            if brand == 'ram' and ('paramus' in s or 'framingham' in s):
-                continue
-            if brand == 'ford' and ('oxford' in s or 'crawford' in s or 'stratford' in s):
-                continue
-            s = s.replace(brand, f" {brand} ")
-            has_brand = True
-            
-    s = re.sub(r'\s+', ' ', s).strip().title()
-    s = s.replace(" Vw", " VW").replace(" Bmw", " BMW").replace(" Gmc", " GMC")
-    
-    if is_multi and not has_brand:
-        if any(x in s for x in ["Cares", "Community", "Gives"]):
-            s += " (Community)"
-        elif any(x in s for x in ["Resale", "Classic", "Used", "Preowned"]):
-            pass 
-        else:
-            s += " (Group/Central Site)"
-            
-    return s
-
-def _dealer_domain(url):
-    u = str(url).lower()
-    if not u.startswith('http'):
-        u = 'http://' + u
-    return re.sub(r'^(www\.)', '', urlparse(u).netloc)
-
-_BRAND_WORDS = ['honda', 'toyota', 'ford', 'chevrolet', 'chevy', 'nissan', 'jeep', 'chrysler',
-                'dodge', 'ram', 'hyundai', 'kia', 'vw', 'volkswagen', 'bmw', 'mercedes', 'audi',
-                'lexus', 'acura', 'infiniti', 'subaru', 'mazda', 'volvo', 'porsche', 'buick', 'gmc',
-                'cadillac', 'lincoln', 'mitsubishi', 'genesis', 'land rover', 'jaguar', 'mini']
-
-def is_group_site_url(url, is_multi=False):
-    """
-    True when this site is a group/central site rather than a single rooftop.
-    Order of evidence:
-      1. the "Is Group Site" column in the DealerNames tab, if filled in;
-      2. the dealer's real name (sheet or its own website): a brand in the
-         name means a rooftop ("Ted Britt Ford of Chantilly"); "Group" or
-         "Dealerships" means a group site; any other named store (a truck or
-         collision center) is a rooftop;
-      3. only with no name at all, the old guess from the domain.
-    """
-    dom = _dealer_domain(url)
-    flags = st.session_state.get("dealer_group_flags") or {}
-    if dom in flags:
-        return bool(flags[dom])
-    names = st.session_state.get("dealer_display_names") or {}
-    nm = names.get(dom) or HARVESTED_DEALER_NAMES.get(dom)
-    if nm:
-        low = nm.lower()
-        if any(re.search(r'\b' + re.escape(b) + r'\b', low) for b in _BRAND_WORDS):
-            return False
-        return bool(re.search(r'\b(group|dealerships|auto group|automotive group)\b', low))
-    return "(Group/Central Site)" in smart_dealer_name(url, is_multi)
-
-def dealer_display_name(url, is_multi=False):
-    """
-    Client-facing dealer name. Uses the DealerNames sheet tab when the domain is
-    listed (spelled the way the client spells it); otherwise falls back to the
-    name derived from the domain, WITHOUT the "(Group/Central Site)" marker —
-    that's carried separately as is_group_site.
-    """
-    names = st.session_state.get("dealer_display_names") or {}
-    dom = _dealer_domain(url)
-    keys = (dom, re.sub(r'^(shop\.|inventory\.|cars\.)', '', dom))
-    for key in keys:                       # 1. DealerNames sheet override
-        if key in names:
-            return names[key]
-    for key in keys:                       # 2. the dealer's own site
-        if key in HARVESTED_DEALER_NAMES and not _looks_like_listing(HARVESTED_DEALER_NAMES[key]):
-            return HARVESTED_DEALER_NAMES[key]
-    # 3. derived from the domain, without the group-site marker
-    return smart_dealer_name(url, is_multi).replace(" (Group/Central Site)", "").strip()
-
-def harvest_names_for_unnamed(urls, session, timeout=8):
-    """
-    Dealers with traffic but no vehicle pages (a truck or service center) never
-    had a page fetched during the scan, so there's nothing to read a name from.
-    Fetch their homepage once. Skips any dealer already named by the sheet or
-    the scan, so normal dealers cost nothing extra.
-    """
-    names = st.session_state.get("dealer_display_names") or {}
-    seen = set()
-    for u in urls:
-        dom = _dealer_domain(u)
-        if not dom or dom in seen or dom in names or (
-                dom in HARVESTED_DEALER_NAMES and not _looks_like_listing(HARVESTED_DEALER_NAMES[dom])):
-            continue
-        seen.add(dom)
-        try:
-            r = session.get(f"https://{dom}/", timeout=timeout, headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                              "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"})
-            if r.status_code == 200 and r.text:
-                nm = harvest_dealer_name_from_html(r.text, BeautifulSoup(r.text, 'html.parser'), dom)
-                if nm:
-                    HARVESTED_DEALER_NAMES[dom] = nm
-        except Exception:
-            continue
-
-def resolve_dealer_names(urls, is_multi=False):
-    """
-    domain -> display name for a run. If two different domains resolve to the
-    same name (e.g. a group site and a rooftop both self-describe as the
-    group), those domains fall back to their domain-derived names so the
-    stores are never merged into one row.
-    """
-    by_dom = {}
-    for u in urls:
-        d = _dealer_domain(u)
-        if d and d not in by_dom:
-            by_dom[d] = (u, dealer_display_name(u, is_multi))
-    counts = {}
-    for _d, (_u, n) in by_dom.items():
-        counts[n] = counts.get(n, 0) + 1
-    out = {}
-    for d, (u, n) in by_dom.items():
-        if counts[n] > 1:
-            n = smart_dealer_name(u, is_multi).replace(" (Group/Central Site)", "").strip()
-        out[d] = n
-    return out
-
-def clean_name_universal(url):
-    year = get_year(url)
-    if not year: return "Unknown Vehicle"
-    
-    parsed = urlparse(str(url))
-    path_str = parsed.path + (("?" + parsed.query) if parsed.query else "")
-    path_str = unquote(path_str)          # "F%2B150" -> "F+150"
-    
-    brands = ['Jeep', 'Ford', 'Gmc', 'Toyota', 'Dodge', 'Ram', 'Chrysler', 'Chevrolet', 'Honda', 'Nissan', 'Hyundai', 'Kia', 'Bmw', 'Lexus', 'Volvo', 'Volkswagen', 'Subaru', 'Mazda', 'Mercedes', 'Audi', 'Cadillac', 'Buick', 'Acura', 'Infiniti', 'Lincoln', 'Land Rover', 'Jaguar', 'Porsche', 'Mini']
-    make = ""
-    for b in brands:
-        if b.lower() in path_str.lower():
-            make = b.title()
-            break
-            
-    parts = path_str.split(str(year), 1)
-    rest = parts[-1] if len(parts) > 1 else path_str
-    
-    rest = rest.replace('/', ' ').replace('-', ' ').replace('+', ' ').replace('.htm', '').replace('.html', '')
-    tokens = rest.split()
-    
-    junk = ['Baltimore', 'Ephrata', 'Md', 'Maryland', 'Heritage', 'Twin', 'Pine', 'Wholesale', 'New', 'Used', 'Preowned', 'Inventory', 'Parts', 'Service', 'Finance', 'Global', 'Incentives', 'Offers', 'Suv', 'Truck', 'Coupe', 'Sedan', 'Vehicle', 'Vehicles']
-    clean_tokens = [t for t in tokens if not (len(t) > 10 and any(c.isdigit() for c in t)) and t.title() not in junk and t.title() != make]
-    
-    clean_tokens = [t for t in clean_tokens if t != str(year)]
-    
-    return f"{year} {make} {' '.join(clean_tokens)}".title().strip()
-
-# Ad servers / click trackers that occasionally appear in the export. Their rows
-# are not dealer pages and must not count as an extra "dealer" (which would turn
-# a single-store report into a group report).
-AD_TRACKER_DOMAINS = (
-    'simpli.fi', 'doubleclick.net', 'googleadservices.com', 'googlesyndication.com',
-    'adsrvr.org', 'facebook.com', 'fb.com', 'google.com', 'bing.com', 'linktr.ee',
-)
-
-def is_ad_tracker_url(url):
-    dom = urlparse(str(url)).netloc.lower()
-    return any(dom == d or dom.endswith('.' + d) for d in AD_TRACKER_DOMAINS)
-
-RESEARCH_PAGE_PATTERNS = (
-    '/blog', '/blogs/', '/news/', '/article', '/research/', '-vs-', '-versus-',
-    'comparison', 'trim-level', 'trim-guide', 'buyers-guide', 'buying-guide',
-    '-review', '/reviews/', 'model-research', 'showroom/', '/research', '-research',
-)
-
-def is_model_landing_page(url):
-    """Model brochure / SEO pages like '/2025-ford-f-150-baltimore-md.html' or
-    '/shop/new/2025/ford/f-150': a year and a model but no specific vehicle -
-    no VIN and no listing ID. Not inventory, so never a viewed vehicle."""
-    u = str(url).lower().split('?')[0].split('#')[0]
-    if extract_vin(u) != 'N/A':
-        return False
-    path = urlparse(u).path
-    toks = re.split(r'[/\-._+]', path)
-    if any(len(t) >= 8 and sum(c.isdigit() for c in t) >= 3 for t in toks):
-        return False                       # carries a listing/page ID
-    return bool(re.search(r'/(19|20)\d{2}-[a-z][a-z0-9-]*(\.html?)?/?$', path) or
-                re.search(r'/shop/(new/|used/)?(19|20)\d{2}/[a-z-]+/[a-z0-9-]+/?$', path))
-
-def model_landing_mask(df, max_share=0.5):
-    """
-    Rows that are model brochure pages, per site, with a safety valve: if the
-    rule would flag more than max_share of a site's vehicle pages, that site's
-    vehicle URLs simply don't carry IDs (an unusual platform), so the rule is
-    switched off for that site rather than wiping out its inventory.
-    """
-    if df is None or df.empty or 'Page Url' not in df.columns:
-        return pd.Series(False, index=getattr(df, 'index', None))
-    cat = df['Category'].astype(str) if 'Category' in df.columns else pd.Series('', index=df.index)
-    cand = cat.str.contains('VDP', na=False)
-    landing = df['Page Url'].map(is_model_landing_page) & cand
-    if not landing.any():
-        return landing
-    dom = df['Page Url'].map(_dealer_domain)
-    share = landing.groupby(dom).sum() / cand.groupby(dom).sum().clip(lower=1)
-    ok_doms = set(share[share <= max_share].index)
-    return landing & dom.isin(ok_doms)
-
-def is_research_page(url):
-    """Blog posts, comparisons and model guides carry a year in the URL but are
-    not vehicles - they must never be scanned as VDPs (a deleted post would read
-    as a 'sale')."""
-    if extract_vin(url) != 'N/A':
-        return False                       # a page carrying a real VIN is a vehicle
-    try:
-        path = urlparse(str(url) if '://' in str(url) else 'http://' + str(url)).path.lower()
-    except Exception:
-        path = str(url).lower()
-    return any(p in path for p in RESEARCH_PAGE_PATTERNS)
-
-def normalize_report_frame(df):
-    """Applied whenever a stored report is displayed or exported, so reports
-    run before a fix get it too: research/blog pages are never vehicles, and
-    vehicle names are URL-decoded ('F%2B150' -> 'F 150')."""
-    if df is None or df.empty or 'Page Url' not in df.columns:
-        return df
-    df = df.copy()
-    research = df['Page Url'].map(is_research_page) | model_landing_mask(df) | \
-        df['Page Url'].astype(str).str.lower().str.contains('offerdetail', regex=False)
-    if 'Category' in df.columns and research.any():
-        df.loc[research & df['Category'].astype(str).str.contains('VDP', na=False), 'Category'] = 'Other'
-        if 'Is Sold' in df.columns:
-            df.loc[research, 'Is Sold'] = False
-    if 'Vehicle Name' in df.columns:
-        df['Vehicle Name'] = df['Vehicle Name'].map(
-            lambda n: decode_vehicle_text(n).title() if isinstance(n, str) and '%' in n else n)
-    df = dedupe_vehicles_by_vin(df)
-    return df
-
-_CTA_URL_RE = r'/cta\b|check-?availability|/form/|/inquiry|confirm-availability|/lead'
-
-def _domain_is_group_site(dom, dealer_name=None):
-    """Group/central site vs. single store, for dedupe ownership. Uses the
-    DealerNames flag, then the dealer's real name (a brand in it = a store),
-    then the app's usual detection."""
-    flags = st.session_state.get("dealer_group_flags") or {}
-    if dom in flags:
-        return bool(flags[dom])
-    nm = str(dealer_name or '').lower()
-    if nm:
-        if any(re.search(r'\b' + re.escape(b) + r'\b', nm) for b in _BRAND_WORDS):
-            return False
-        if re.search(r'\b(group|dealerships|auto group|automotive group)\b', nm):
-            return True
-    try:
-        return bool(is_group_site_url(f"https://{dom}/", True))
-    except Exception:
-        return False
-
-def traffic_category(frame):
-    """Category to use for traffic-mix totals (falls back to Category)."""
-    col = 'Traffic Category' if 'Traffic Category' in frame.columns else 'Category'
-    return frame[col].rename('Category')
-
-def dedupe_vehicles_by_vin(df):
-    """
-    One vehicle, one row - so no car is counted twice.
-
-    1. Same site: a dealer site gives one car several URLs (the VDP, its /cta
-       "check availability" page, re-titled listings, tracking variants). Rows
-       on one site sharing a VIN collapse to the copy with the most campaign
-       visits (the main VDP on ties).
-    2. Across sites in a group report: group sites and sister stores re-list
-       each other's cars. Each VIN is counted once in the group, credited to a
-       STORE (never the group site) - the store whose copy drew the most
-       campaign visits. It counts as sold only if every checked copy says
-       sold; if any site still lists it, it is Available (never a false sale).
-       The vehicle keeps the visit count of its most-visited copy (no adding
-       across pages, so engagement is never inflated).
-
-    Extra copies are kept as traffic ('Other' pages), so visit totals never
-    change; they just stop counting as extra vehicles. If the kept row couldn't
-    be checked but a copy was, the copy's status is used.
-    """
-    need = {'VIN', 'Category', 'Page Url', 'Attributed Unique Visitors'}
-    if df is None or df.empty or not need <= set(df.columns):
-        return df
-    vin = df['VIN'].astype(str).str.upper().str.strip()
-    is_vdp = df['Category'].astype(str).str.contains('VDP', na=False) & \
-        vin.str.match(r'^[A-HJ-NPR-Z0-9]{17}$')
-    if is_vdp.sum() < 2:
-        return df
-    sub = df.loc[is_vdp, ['Page Url', 'Attributed Unique Visitors']].copy()
-    sub['_vin'] = vin[is_vdp]
-    sub['_dom'] = sub['Page Url'].map(_dealer_domain)
-    sub['_v'] = pd.to_numeric(sub['Attributed Unique Visitors'], errors='coerce').fillna(0)
-    sub['_cta'] = sub['Page Url'].astype(str).str.lower().str.contains(_CTA_URL_RE, regex=True)
-    sub = sub.sort_values(['_v', '_cta'], ascending=[False, True], kind='mergesort')
-    same_site_dupes = sub.duplicated(['_dom', '_vin'], keep='first')
-    multi_site = sub['_dom'].nunique() > 1
-    cross_dupes_any = multi_site and sub[~same_site_dupes].duplicated('_vin').any()
-    if not same_site_dupes.any() and not cross_dupes_any:
-        return df
-
-    df = df.copy()
-    has_status = 'Sold_Status' in df.columns
-    has_sold = 'Is Sold' in df.columns
-    checked = lambda i: has_status and str(df.at[i, 'Sold_Status']).startswith(('SOLD', 'Available'))
-
-    def _take_status(keep_i, src_i):
-        df.at[keep_i, 'Sold_Status'] = df.at[src_i, 'Sold_Status']
-        if has_sold:
-            df.at[keep_i, 'Is Sold'] = bool(df.at[src_i, 'Is Sold'])
-
-    def _resolve_status(keep_i, ordered):
-        """Never report a false sale: if ANY checked copy is still listed, the
-        car is Available; it is sold only when every checked copy says sold.
-        `ordered` lists the copies in order of preference (stores first)."""
-        if not has_status:
-            return
-        chk = [i for i in ordered if checked(i)]
-        if not chk:
-            return
-        avail = [i for i in chk if str(df.at[i, 'Sold_Status']).startswith('Available')]
-        src = avail[0] if avail else chk[0]
-        if src != keep_i:
-            _take_status(keep_i, src)
-
-    if 'Traffic Category' not in df.columns:
-        # What each page IS for the traffic mix. A duplicate vehicle page stops
-        # counting as an extra vehicle, but its visits are still vehicle-page
-        # traffic.
-        df['Traffic Category'] = df['Category']
-    drop = set()
-    # --- 1. same site ---
-    if same_site_dupes.any():
-        for _k, grp in sub[sub.duplicated(['_dom', '_vin'], keep=False)].groupby(['_dom', '_vin'], sort=False):
-            keep_i = grp.index[0]
-            _resolve_status(keep_i, list(grp.index))
-            drop.update(grp.index[1:])
-
-    # --- 2. across sites (group reports) ---
-    if multi_site:
-        kept = sub[~sub.index.isin(drop)]
-        multi = kept[kept.duplicated('_vin', keep=False)]
-        if not multi.empty:
-            dealer_of = df['Dealer'] if 'Dealer' in df.columns else pd.Series('', index=df.index)
-            dom_name = {}
-            for i in multi.index:
-                dom_name.setdefault(multi.at[i, '_dom'], dealer_of.get(i, ''))
-            is_group = {d: _domain_is_group_site(d, n) for d, n in dom_name.items()}
-            for _vin, grp in multi.groupby('_vin', sort=False):
-                keep_i = grp.index[0]                          # most-visited copy
-                stores = [i for i in grp.index if not is_group.get(grp.at[i, '_dom'], False)]
-                owner_i = stores[0] if stores else keep_i      # most-visited STORE copy
-                if owner_i != keep_i and 'Dealer' in df.columns:
-                    df.at[keep_i, 'Dealer'] = df.at[owner_i, 'Dealer']   # credit the store
-                _resolve_status(keep_i, stores + [i for i in grp.index if i not in stores])
-                drop.update(i for i in grp.index if i != keep_i)
-
-    if drop:
-        idx = list(drop)
-        df.loc[idx, 'Category'] = 'Other'
-        if has_sold:
-            df.loc[idx, 'Is Sold'] = False
-    return df
-
-def categorize(u):
-    u = str(u).lower()
-    if is_research_page(u):
-        return 'Other'
-    
-    if any(x in u for x in ['thank', 'confirm', 'success']):
-        return 'Online Conversions'
-        
-    if u.endswith('.com/') or u.endswith('.com'): return 'Homepage'
-    if any(x in u for x in ['incentive', 'offers', 'offerdetail', 'specials', 'promotions', 'rebate']):
-        return 'Incentives/Offers'
-    # A URL carrying a real VIN is a vehicle page, even when the vehicle itself
-    # mentions a service body ("F-350 XL DRW Service Body").
-    if get_year(u) and extract_vin(u) != 'N/A':
-        return 'VDP'
-    if any(x in u for x in ['service', 'parts', 'collision', 'appointment', 'maintenance']): return 'Service'
-    
-    if any(x in u for x in ['incentive', 'offers', 'specials', 'promotions', 'rebate']): 
-        return 'Incentives/Offers'
-        
-    if 'index.htm' in u or u.endswith('searchnew.aspx') or u.endswith('searchused.aspx') or u.endswith('searchall.aspx'):
-        if 'new' in u: return 'New Car Search'
-        if 'used' in u or 'preowned' in u: return 'Used Car Search'
-        return 'General Search'
-        
-    if get_year(u): return 'VDP'
-    
-    if any(x in u for x in ['search', 'inventory', 'vehicles']):
-        if 'new' in u: return 'New Car Search'
-        if 'used' in u or 'preowned' in u: return 'Used Car Search'
-        return 'General Search'
-        
-    return 'Other'
 
 from collections import defaultdict
 
@@ -3144,38 +1928,6 @@ from collections import defaultdict
 # no 1,000-record pagination ceiling. Runs on algolia.net, never the firewall.
 # ======================================================================
 
-# Real VINs discovered during the scan (for dealers whose URLs don't carry one).
-HARVESTED_VINS = {}
-
-def _vin_key(url):
-    """Key for HARVESTED_VINS: the dealer's domain plus the page ID - or the
-    whole path when the link has no ID - so two cars can never share a key
-    (".../123/details" and ".../456/details" are different cars), and one
-    dealer's pages never pick up another dealer's VIN."""
-    try:
-        dom = _dealer_domain(url)
-        k = url_key(url)
-        if not re.search(r'[0-9a-fA-F]{16,}', k or ''):
-            k = urlparse(str(url)).path.rstrip('/').lower()
-        return f"{dom}|{k}"
-    except Exception:
-        return ""
-
-def url_key(url):
-    """
-    The identifying token from a VDP link, for dealers whose URLs carry a page
-    ID instead of a VIN (e.g. .../2024-Acura-MDX-Macon-0b4e4a42ac18...b630.htm
-    -> '0b4e4a42ac184abdfb3c758d6119b630'). Falls back to the last path slug.
-    """
-    try:
-        path = urlparse(str(url)).path.rstrip('/')
-        slug = re.sub(r'\.html?$', '', path.split('/')[-1])
-        m = re.findall(r'[0-9a-fA-F]{16,}', slug)
-        if m:
-            return m[-1]
-        return slug
-    except Exception:
-        return ""
 
 def resolve_algolia_keys(domain, cfg, keys, session):
     """
@@ -3295,20 +2047,6 @@ def _find_secret(obj, name, depth=0):
         pass
     return ""
 
-def redact_secrets(text):
-    """Strip credentials from any text before it is stored or shown: query
-    parameters like api_key=..., and the configured MarketCheck key itself
-    (exception messages from requests include the full request URL)."""
-    t = str(text or '')
-    t = re.sub(r'(?i)((?:api[_-]?key|apikey|key|token|secret|password|x-api-key)\s*[=:]\s*)[^&\s\'"<>]+',
-               r'\1***', t)
-    try:
-        k = get_marketcheck_key()
-        if k and len(str(k)) >= 8:
-            t = t.replace(str(k), '***')
-    except Exception:
-        pass
-    return t
 
 def get_marketcheck_key():
     """
@@ -3391,13 +2129,15 @@ MC_BUDGET = _mc_setting_int("MARKETCHECK_BUDGET", 75)
 
 # Optional month-wide ceiling across ALL reports (0 = disabled). For the free
 # plan set MARKETCHECK_MONTHLY_CAP = 450 in settings: runs stop spending when
-# the month's total (from the UsageStats log) reaches the cap, keeping a
+# the month's total (from the lookup store's ledger) reaches the cap, keeping a
 # reserve under the plan's 500-call allowance.
 MC_MONTH_CAP = _mc_setting_int("MARKETCHECK_MONTHLY_CAP", 0)
 
-# Dealer-inventory memory: complete MarketCheck store pulls are remembered in
-# the Google Sheet ("MCCache" tab) and reused for this many days, so repeat
-# reports on the same blocked dealer cost ZERO lookups. 0 disables.
+# Dealer-inventory memory: what MarketCheck said about a dealer's vehicles is
+# remembered in the lookup store (see get_mc_store below), so repeat reports on
+# the same blocked dealer cost ZERO lookups. A vehicle confirmed sold is kept
+# for good; one seen still listed, and a complete store pull, are trusted for
+# this many days. 0 disables.
 MC_CACHE_DAYS = _mc_setting_int("MARKETCHECK_CACHE_DAYS", 7)
 
 # Auto-continue: when the per-pass budget stops a run mid-dealer, automatically
@@ -3416,642 +2156,69 @@ MC_MIN_UNRESOLVED = _mc_setting_int("MARKETCHECK_MIN_UNRESOLVED", 10)
 # MARKETCHECK_PAGE_SIZE = 200 in settings and big dealers cost ~1/4 the calls.
 MC_PAGE_SIZE = _mc_setting_int("MARKETCHECK_PAGE_SIZE", 50)
 
-class _MCStop(Exception):
-    """Raised by the governor to halt the market-lookup phase immediately."""
-    def __init__(self, reason):
-        super().__init__(reason)
-        self.reason = reason   # "budget" | "limit" | "errors"
-
-class _MCGovernor:
-    """
-    Gatekeeper for every market lookup. Enforces the per-run budget, paces
-    requests under the plan's rate limit, and halts the phase instantly on
-    quota/auth refusals or repeated failures — so a run can never hang and can
-    never drain the monthly allowance.
-    """
-    def __init__(self, session, budget, month_used=0, month_cap=0):
-        self._s = session
-        self.budget = budget
-        self.month_used = int(month_used or 0)
-        self.month_cap = int(month_cap or 0)
-        self.count = 0
-        self.stopped = None        # None, or the _MCStop reason
-        self.last_error = None     # human-readable detail of the last failure
-        self._fail_streak = 0
-
-    def get(self, *a, **k):
-        if self.stopped:
-            raise _MCStop(self.stopped)
-        if self.count >= self.budget:
-            self.stopped = "budget"
-            raise _MCStop("budget")
-        if self.month_cap and (self.month_used + self.count) >= self.month_cap:
-            self.stopped = "monthly"
-            raise _MCStop("monthly")
-        time.sleep(0.22)           # pace safely under 5 requests/second
-        self.count += 1
-        try:
-            r = self._s.get(*a, **k)
-        except _MCStop:
-            raise
-        except Exception as e:
-            self.last_error = redact_secrets(f"{type(e).__name__}: {str(e)[:160]}")
-            self._fail_streak += 1
-            if self._fail_streak >= 3:
-                self.stopped = "errors"
-                raise _MCStop("errors")
-            raise
-        if r.status_code in (401, 403, 429):
-            # Key rejected / quota exhausted / rate refusal: stop the whole
-            # phase now rather than burning calls into a wall.
-            self.stopped = "limit"
-            raise _MCStop("limit")
-        if r.status_code != 200:
-            try:
-                body = str(r.text)[:200]
-            except Exception:
-                body = ""
-            self.last_error = redact_secrets(f"HTTP {r.status_code}: {body}")
-            self._fail_streak += 1
-            if self._fail_streak >= 3:
-                self.stopped = "errors"
-                raise _MCStop("errors")
-        else:
-            self._fail_streak = 0
-        return r
-
-def _mc_cache_load(conn):
-    """Read the MCCache tab -> {domain: {active, absent, complete, age}}. Best-effort."""
-    out = {}
+# --- SHARED ENGINE: settings, store and per-run state ---
+# The scan engine (auto_analyst_engine) reads no settings itself: everything it
+# needs is handed to it here.
+def _scan_setting(name, default, cast=int):
+    """A page-scan politeness setting. 0 / off / none = that limit is off."""
     try:
-        df = conn.read(worksheet="MCCache", ttl=0)
-        now = datetime.datetime.now(datetime.timezone.utc)
-        for _, row in df.iterrows():
-            dom = str(row.get("Domain", "")).strip().lower()
-            try:
-                ts = pd.to_datetime(str(row.get("Timestamp", "")), utc=True)
-                age = (now - ts.to_pydatetime()).total_seconds() / 86400.0
-            except Exception:
-                continue
-            def _vset(cell):
-                return {v for v in (x.strip().upper() for x in str(cell or "").split(","))
-                        if len(v) == 17}
-            active = _vset(row.get("ActiveVINs", ""))
-            absent = _vset(row.get("AbsentVINs", ""))
-            complete = str(row.get("Complete", "")).strip().upper() in ("TRUE", "1", "YES")
-            if dom and (active or absent) and age >= 0:
-                out[dom] = {"active": active, "absent": absent,
-                            "complete": complete, "age": age}
+        v = str(_find_secret(st.secrets, name)).strip().lower()
     except Exception:
-        pass
-    return out
-
-def _mc_cache_save(conn, updates, max_age_days=7):
-    """
-    Upsert {domain: {active, absent, complete}} into MCCache. A partial (per-VIN)
-    result merges into a fresh existing row instead of replacing it; a complete
-    store snapshot replaces the row and restarts its clock. Never raises.
-    """
-    if not updates:
-        return
-    try:
-        cols = ["Domain", "ActiveVINs", "AbsentVINs", "Complete", "Count", "Timestamp"]
-        try:
-            df = conn.read(worksheet="MCCache", ttl=0)
-            if df is None or not isinstance(df, pd.DataFrame):
-                df = pd.DataFrame(columns=cols)
-        except Exception:
-            df = pd.DataFrame(columns=cols)
-        existing = _mc_cache_load(conn) if len(df) else {}
-        rows = {}
-        for _, r in df.iterrows():
-            d = str(r.get("Domain", "")).strip().lower()
-            if d:
-                rows[d] = {c: r.get(c, "") for c in cols}
-        now = str(datetime.datetime.now(datetime.timezone.utc))
-        for dom, upd in updates.items():
-            active = set(upd.get("active") or set())
-            absent = set(upd.get("absent") or set())
-            complete = bool(upd.get("complete"))
-            prev = existing.get(dom)
-            ts = now
-            if prev and prev["age"] <= max_age_days and not complete:
-                # Merge partial knowledge into the fresh existing row; keep its
-                # clock so staleness is anchored to the oldest information.
-                active |= prev["active"]
-                absent |= prev["absent"] - active
-                complete = prev["complete"]
-                old_row = rows.get(dom, {})
-                ts = old_row.get("Timestamp", now) or now
-            if complete:
-                absent = set()   # a complete snapshot implies absence for the rest
-            if not active and not absent:
-                continue         # nothing learned: never write an empty row
-            if len(active) + len(absent) > 2500:   # keep cells under Sheets limits
-                continue
-            rows[dom] = {"Domain": dom,
-                         "ActiveVINs": ",".join(sorted(active)),
-                         "AbsentVINs": ",".join(sorted(absent)),
-                         "Complete": "TRUE" if complete else "FALSE",
-                         "Count": len(active) + len(absent),
-                         "Timestamp": ts}
-        data = pd.DataFrame(list(rows.values()), columns=cols)
-        try:
-            conn.update(worksheet="MCCache", data=data)
-        except Exception:
-            conn.create(worksheet="MCCache", data=data)   # tab doesn't exist yet
-    except Exception:
-        pass
-
-def _mc_request(domain, api_key, session, year=None, year_range=None, car_type=None, price_range=None, rows=50, start=0):
-    """One MarketCheck dealer-inventory request. Returns (num_found, listings) or (None, None)."""
-    on_search = (MC_ENDPOINT == _MC_DEFAULT_ENDPOINT)
-    if on_search:
-        # The Inventory Search API hard-caps rows at 50 and 422s on more —
-        # clamp here so a MARKETCHECK_PAGE_SIZE=200 setting (fine on the old
-        # syndication endpoint) can't poison every request.
-        try:
-            rows = min(int(rows), 50)
-        except Exception:
-            rows = 50
-    params = {"api_key": api_key, "source": domain, "rows": str(rows), "start": str(start)}
-    if year:
-        params["year"] = str(year)
-    if year_range:
-        translated = False
-        if on_search:
-            # The search endpoint has no year_range param; send a comma list
-            # of years instead (equivalent filter, universally supported).
-            try:
-                lo, hi = (int(x) for x in str(year_range).split("-"))
-                if 0 <= hi - lo <= 30:
-                    params["year"] = ",".join(str(y) for y in range(lo, hi + 1))
-                    translated = True
-            except Exception:
-                pass
-        if not translated:
-            params["year_range"] = year_range
-    if car_type:
-        params["car_type"] = car_type
-    if price_range:
-        params["price_range"] = price_range
-    try:
-        r = session.get(MC_ENDPOINT, params=params, timeout=25)
-        if r.status_code != 200:
-            return (None, None)
-        data = r.json()
-        if "num_found" not in data:
-            if hasattr(session, "last_error"):
-                session.last_error = f"200 OK but unexpected body: {str(data)[:140]}"
-            return (None, None)
-        return (data.get("num_found", 0), data.get("listings", []))
-    except _MCStop:
-        raise   # governor halt: must reach the orchestrator, never swallowed
-    except Exception as e:
-        if hasattr(session, "last_error"):
-            session.last_error = redact_secrets(f"response error: {type(e).__name__}: {str(e)[:140]}")
-        return (None, None)
-
-def normalize_vdp_url(url):
-    """
-    Canonical form of a VDP link for matching our report URLs against the
-    dealer's live listings: host without www, lowercase path, no query string,
-    no trailing slash or .htm/.html suffix.
-    """
-    try:
-        p = urlparse(str(url).strip().lower())
-        host = p.netloc.replace("www.", "")
-        path = re.sub(r'\.html?$', '', p.path.rstrip('/'))
-        if not host and not path:
-            return ""
-        return f"{host}{path}"
-    except Exception:
-        return ""
-
-def _mc_pull(domain, api_key, session, year=None, year_range=None, car_type=None, price_range=None):
-    """
-    Pull a slice's VINs (and the dealer VDP URLs on those listings), paging in
-    MC_PAGE_SIZE steps. Aborts early (no paging) if the slice is over the
-    free-tier cap, so an over-cap slice costs ONE call, not ten.
-    Returns (vin_set, complete, num_found, url_set): complete means we got the
-    whole slice (so an absent vehicle is genuinely sold). url_set lets us match
-    dealers whose VDP links carry page IDs instead of VINs.
-    """
-    def _harvest(listings, vins, urls):
-        """urls is a {normalized_vdp_url: vin} map so a URL match can also
-        recover the real VIN for dealers whose links don't carry one."""
-        for lst in listings:
-            v = str(lst.get("vin", "")).upper().strip()
-            if v:
-                vins.add(v)
-            for key in ("vdp_url", "vdp_url_full", "url"):
-                u = lst.get(key)
-                if u:
-                    n = normalize_vdp_url(u)
-                    if n:
-                        urls[n] = v if is_plausible_vin(v) else urls.get(n)
-                    break
-
-    nf, listings = _mc_request(domain, api_key, session, year=year, year_range=year_range,
-                               car_type=car_type, price_range=price_range, rows=MC_PAGE_SIZE, start=0)
-    if nf is None:
-        return (set(), False, None, {})
-    vins, urls = set(), {}
-    _harvest(listings, vins, urls)
-    if nf > MC_PAGE_CAP:
-        return (vins, False, nf, urls)   # over cap -> caller sub-slices
-    start = len(listings)
-    while start < nf and start < MC_PAGE_CAP:
-        nf2, more = _mc_request(domain, api_key, session, year=year, year_range=year_range,
-                                car_type=car_type, price_range=price_range, rows=MC_PAGE_SIZE, start=start)
-        if nf2 is None or not more:
-            break
-        _harvest(more, vins, urls)
-        start += len(more)
-    return (vins, start >= nf, nf, urls)
-
-def _mc_apply_by_url(out, items, url_set, min_match_rate=0.2):
-    """
-    Resolve vehicles by matching their VDP link against the dealer's live
-    listings — for sites whose URLs carry page IDs instead of VINs.
-    A match rate below min_match_rate means the two URL formats don't line up
-    (MarketCheck may publish a different link style), so we resolve NOTHING
-    rather than risk declaring live cars sold. Returns the match rate, or None
-    if the attempt was rejected.
-    """
-    if not url_set or not items:
+        return default
+    if not v:
+        return default
+    if v in ("0", "off", "none", "false"):
         return None
-    # Match on the page ID rather than the whole path: these sites serve the
-    # SAME vehicle under several slugs (.../2025-Honda-Pilot-Macon-<id> and
-    # .../2025-Honda-Pilot-Macon-Georgia-<id>), and MarketCheck publishes only
-    # one of them. Full-path matching marked the other variant sold.
-    id_map = {}
-    for n, v in (url_set.items() if isinstance(url_set, dict)
-                 else ((x, None) for x in url_set)):
-        k = url_key(n)
-        if k:
-            id_map[k] = v if v else id_map.get(k)
-    normed = [(u, url_key(u), normalize_vdp_url(u)) for u, _v in items]
-    hits = sum(1 for _u, k, n in normed
-               if (k and k in id_map) or (n and n in url_set))
-    rate = hits / max(len(normed), 1)
-    if rate < min_match_rate:
-        return None
-    for u, k, n in normed:
-        matched = (k and k in id_map) or (n and n in url_set)
-        if matched:
-            out[u] = "Available"
-            # Recover the real VIN from the matched listing (these dealers'
-            # links don't contain one).
-            real = id_map.get(k) if k in id_map else (
-                url_set.get(n) if isinstance(url_set, dict) else None)
-            if real and is_plausible_vin(real):
-                HARVESTED_VINS[_vin_key(u)] = real
-        else:
-            out[u] = "SOLD (Not in Market Inventory)"
-    return rate
-
-def _mc_apply(out, items, vin_set, complete):
-    """Assign Available/Sold to report items from a pulled slice."""
-    for url, vin in items:
-        if vin.upper().strip() in vin_set:
-            out[url] = "Available"
-        elif complete:
-            out[url] = "SOLD (Not in Market Inventory)"
-        # partial slice -> leave the car's original result (no false sold)
-
-def _mc_pull_priced(domain, api_key, session, year, car_type, lo, hi, depth=0, parent_nf=None):
-    """
-    Pull a car_type slice within a price band [lo, hi]. If that band is STILL over
-    the cap, split it at the midpoint and recurse — so any distribution eventually
-    fits. Stops splitting if a narrower band doesn't actually shrink the results
-    (filter ignored by the data), so calls are never wasted on useless recursion.
-    Returns (vin_set, complete).
-    """
-    vins, complete, nf, _u = _mc_pull(domain, api_key, session, year=year,
-                                  car_type=car_type, price_range=f"{lo}-{hi}")
-    if nf is None:
-        return (set(), False)
-    if complete:
-        return (vins, True)
-    if parent_nf is not None and nf >= parent_nf:
-        return (vins, False)   # band didn't narrow anything -> splitting is futile
-    if depth >= 4 or (hi - lo) <= 1000:
-        return (vins, False)   # can't split further -> partial (never false-sold)
-    mid = (lo + hi) // 2
-    v1, c1 = _mc_pull_priced(domain, api_key, session, year, car_type, lo, mid, depth + 1, nf)
-    v2, c2 = _mc_pull_priced(domain, api_key, session, year, car_type, mid, hi, depth + 1, nf)
-    return (vins | v1 | v2, c1 and c2)
-
-# Starting price bands for a car_type slice that's over the cap (tuned for autos;
-# any band still too large is split further by _mc_pull_priced).
-MC_PRICE_BANDS = [(0, 45000), (45000, 60000), (60000, 80000), (80000, 100000000)]
-
-def _mc_resolve_year(domain, api_key, session, year, yr_items, out):
-    """Resolve one model year; if over the cap, split by car_type, then by price."""
-    vins, complete, nf, _u = _mc_pull(domain, api_key, session, year=year)
-    if nf is None:
-        return
-    if complete:
-        _mc_apply(out, yr_items, vins, True)
-        return
-    # Over cap -> split by car_type (each piece usually fits under the cap).
-    merged = set(vins)
-    all_complete = True
-    for ct in ("new", "used", "certified"):
-        vs, cp, nf2, _u2 = _mc_pull(domain, api_key, session, year=year, car_type=ct)
-        if nf2 is None:
-            all_complete = False
-            continue
-        if cp:
-            merged |= vs
-        else:
-            # A single car_type still over the cap (e.g. 694 new units) -> split
-            # it by price band, recursing on any band that's itself too large.
-            for lo, hi in MC_PRICE_BANDS:
-                pvs, pcp = _mc_pull_priced(domain, api_key, session, year, ct, lo, hi,
-                                           parent_nf=nf2)
-                merged |= pvs
-                all_complete = all_complete and pcp
-    _mc_apply(out, yr_items, merged, all_complete)
-
-def _mc_band(domain, api_key, session, band_items, out):
-    """
-    Resolve a group of older report years as ONE year_range band (cheap when the
-    years are sparse). If the band is over the cap, fall back to per-year.
-    band_items = [(url, vin, year_int)].
-    """
-    if not band_items:
-        return
-    years = [y for _, _, y in band_items]
-    lo, hi = min(years), max(years)
-    vins, complete, nf, _u = _mc_pull(domain, api_key, session, year_range=f"{lo}-{hi}")
-    if nf is None:
-        return
-    if complete:
-        _mc_apply(out, [(u, v) for u, v, _ in band_items], vins, True)
-        return
-    # Band over the cap -> resolve each year on its own.
-    per_year = defaultdict(list)
-    for u, v, y in band_items:
-        per_year[str(y)].append((u, v))
-    for yr, its in per_year.items():
-        _mc_resolve_year(domain, api_key, session, yr, its, out)
-
-def _mc_vin_batch(chunk, api_key, session, domain=None):
-    """
-    One vins= batch lookup for [(url, vin)]. Returns ({url: status}, error).
-    error is None on success; a string when the filter isn't honored or the
-    call fails (caller decides whether to fall back).
-    """
-    params = {"api_key": api_key, "vins": ",".join(v for _, v in chunk),
-              "rows": "50", "start": "0"}
-    if domain:
-        params["source"] = domain
-    r = session.get(MC_ENDPOINT, params=params, timeout=25)
-    if r.status_code != 200:
-        try:
-            body = str(r.text)[:160]
-        except Exception:
-            body = ""
-        return ({}, f"vins= batch: HTTP {r.status_code}: {body}")
-    data = r.json()
-    nf = int(data.get("num_found", 0) or 0)
-    listings = data.get("listings", [])
-    # Same VIN can be listed by a few sources, but num_found beyond ~20x the
-    # batch means the vins filter was ignored (national results). Refuse to
-    # interpret that — never risk a false Sold.
-    if nf > len(chunk) * 20:
-        return ({}, f"vins= filter not honored (num_found={nf} for {len(chunk)} VINs)")
-    active = set()
-    for lst in listings:
-        vv = str(lst.get("vin", "")).upper().strip()
-        if vv:
-            active.add(vv)
-    start = len(listings)
-    while start < nf and start < 400:
-        r2 = session.get(MC_ENDPOINT, params={**params, "start": str(start)}, timeout=25)
-        if r2.status_code != 200:
-            break
-        more = r2.json().get("listings", [])
-        if not more:
-            break
-        for lst in more:
-            vv = str(lst.get("vin", "")).upper().strip()
-            if vv:
-                active.add(vv)
-        start += len(more)
-    return ({u: ("Available" if v in active else "SOLD (Not in Market Inventory)")
-             for u, v in chunk}, None)
-
-def _mc_vin_single(url, vin, api_key, session, domain=None):
-    """
-    One vin= lookup, scoped to the dealer's domain. The free plan REQUIRES a
-    source/dealer scope on this endpoint (a bare vin= is rejected with 400),
-    and scoping is sharper anyway: "this VIN at this dealer".
-    Returns (status_or_None, error). num_found for a single VIN must be tiny;
-    a huge count means the filter is ignored -> error.
-    """
-    params = {"api_key": api_key, "vin": vin, "rows": "10", "start": "0"}
-    if domain:
-        params["source"] = domain
-    r = session.get(MC_ENDPOINT, params=params, timeout=25)
-    if r.status_code != 200:
-        try:
-            body = str(r.text)[:160]
-        except Exception:
-            body = ""
-        return (None, f"vin= single: HTTP {r.status_code}: {body}")
-    data = r.json()
-    nf = int(data.get("num_found", 0) or 0)
-    if nf > 50:
-        return (None, f"vin= filter not honored (num_found={nf} for 1 VIN)")
-    active = any(str(l.get("vin", "")).upper().strip() == vin
-                 for l in data.get("listings", []))
-    return ("Available" if active else "SOLD (Not in Market Inventory)", None)
-
-def _mc_resolve_vins(domain, items, api_key, session, cache_out=None, out=None):
-    """
-    VIN-based resolution for the search endpoint: ask the market about the
-    exact VINs in the report instead of pulling the dealer's whole store.
-    Adaptive: tries a vins= batch first (~40 VINs per call); if that filter
-    isn't honored by this account, falls back to per-VIN vin= lookups (one
-    call each). If neither filter works, every failure detail is recorded
-    and the dealer is left unresolved — never guessed.
-    items = [(url, vin, year)]. Returns {url: status}. Pass a dict as `out`
-    to keep partial results if a governor stop interrupts the loop mid-dealer.
-    """
-    out = {} if out is None else out
-    valid = []
-    for u, v, _y in items:
-        vv = str(v or "").upper().strip()
-        if is_plausible_vin(vv):     # never spend a lookup on a page-ID slice
-            valid.append((u, vv))
-    if not valid:
-        return out
-    CHUNK = 40
-    # vins= is disabled: the 7/20 diagnostic returned num_found=211 for a
-    # SINGLE VIN (wrong semantics — likely matching historical listings),
-    # while vin= returned exactly 1. Per-VIN is production-proven; the batch
-    # machinery is kept below in case MarketCheck fixes the param.
-    mode = "single"
-    batch_err = None
-    for i in range(0, len(valid), CHUNK):
-        chunk = valid[i:i + CHUNK]
-        if mode in (None, "batch"):
-            try:
-                res, err = _mc_vin_batch(chunk, api_key, session, domain=domain)
-            except _MCStop:
-                raise
-            except Exception as e:
-                res, err = {}, f"vins= batch: {type(e).__name__}"
-            if err is None:
-                mode = "batch"
-                out.update(res)
-                continue
-            if mode == "batch":
-                # Batch worked earlier but failed now: transient — skip chunk.
-                if hasattr(session, "last_error"):
-                    session.last_error = err
-                continue
-            batch_err = err   # first chunk failed -> try per-VIN fallback
-            mode = "single"
-        # Per-VIN mode (fallback)
-        for u, v in chunk:
-            try:
-                status, err = _mc_vin_single(u, v, api_key, session, domain=domain)
-            except _MCStop:
-                raise
-            except Exception as e:
-                status, err = None, f"vin= single: {type(e).__name__}"
-            if err is not None:
-                if hasattr(session, "last_error"):
-                    session.last_error = (err if not batch_err
-                                          else f"{batch_err} | then {err}")
-                if "not honored" in err or "HTTP 4" in err:
-                    break   # systemic: stop burning calls on this dealer
-                continue
-            out[u] = status
-            # Remember each answer AS IT ARRIVES, so a budget/kill-switch stop
-            # mid-dealer can never throw away knowledge already paid for.
-            if cache_out is not None:
-                entry = cache_out.setdefault(domain, {"active": set(),
-                                                      "absent": set(),
-                                                      "complete": False})
-                if status == "Available":
-                    entry["active"].add(v)
-                elif str(status).startswith("SOLD"):
-                    entry["absent"].add(v)
-    return out
-
-def resolve_dealer_marketcheck(domain, items, api_key, session, cache_out=None, out=None):
-    """
-    Resolve one locked dealer's unresolved cars against MarketCheck, minimizing
-    calls. items = [(url, vin, year)]. Each slice is size-checked as it's pulled
-    (aborting after one call if it's over the cap) so we never waste pages:
-      • Small dealers (under the cap): the whole store in one pass.
-      • Big dealers, tiered by age: newest years individually (dense; split by
-        car_type if a single year is over the cap), older years bundled into bands.
-    Returns {url: "Available" | "SOLD (Not in Market Inventory)"}.
-    """
-    out = {} if out is None else out
-    # On the search endpoint: store-pull first (the 7/20 diagnostic confirmed
-    # source= is honored there — Hamby returned num_found=75, dealer-sized),
-    # which resolves a whole dealer in ceil(inventory/50) calls. The VIN path
-    # (proven in production 7/20: exact match to baseline) is the fallback for
-    # errors, unfiltered-looking responses, and whatever a partial pull left.
-    if MC_ENDPOINT == _MC_DEFAULT_ENDPOINT:
-        vins_s, complete_s, nf_s, urls_s = _mc_pull(domain, api_key, session)
-        # Does this report even have VINs to match on? Some dealer platforms
-        # publish page IDs instead (e.g. .../2024-Acura-MDX-Macon-0b4e...b630.htm).
-        _usable_vins = sum(1 for _u, v, _y in items if is_plausible_vin(v))
-        _vinless = _usable_vins < max(1, int(len(items) * 0.5))
-        if nf_s is not None and 0 <= nf_s <= 25000:
-            if complete_s:
-                if _vinless:
-                    # No VINs on our side: match on the dealer's own VDP links.
-                    rate = _mc_apply_by_url(out, [(u, v) for u, v, _ in items], urls_s)
-                    if rate is not None:
-                        return out
-                    if hasattr(session, "last_error"):
-                        session.last_error = (
-                            f"{domain}: no VINs in the report URLs and the live listing "
-                            f"links didn't match either - left unresolved rather than "
-                            f"guessing")
-                    return out
-                if cache_out is not None:
-                    cache_out[domain] = {"active": set(vins_s), "absent": set(),
-                                         "complete": True}
-                _mc_apply(out, [(u, v) for u, v, _ in items], vins_s, True)
-                return out
-            # Partial pull (over the page cap): found VINs are safely
-            # Available; resolve the remainder per-VIN.
-            _mc_apply(out, [(u, v) for u, v, _ in items], vins_s, False)
-            if cache_out is not None and vins_s:
-                cache_out[domain] = {"active": set(vins_s), "absent": set(),
-                                     "complete": False}
-            remaining = [(u, v, y) for u, v, y in items if u not in out]
-            _mc_resolve_vins(domain, remaining, api_key, session,
-                             cache_out=cache_out, out=out)
-            return out
-        if nf_s is not None and nf_s > 25000 and hasattr(session, "last_error"):
-            session.last_error = (f"source filter returned num_found={nf_s} for "
-                                  f"{domain} — falling back to VIN lookups")
-        _mc_resolve_vins(domain, items, api_key, session,
-                         cache_out=cache_out, out=out)
-        return out
-    # Try the whole store; if it's over the cap this aborts after one call.
-    vins, complete, nf, urls_s = _mc_pull(domain, api_key, session)
-    if nf is None:
-        return out
-    if nf > 25000:
-        # No dealership has 25k cars: the source filter isn't filtering.
-        # Stop this dealer at ONE call instead of sub-slicing into a storm.
-        if hasattr(session, "last_error"):
-            session.last_error = (f"source filter not honored for {domain} "
-                                  f"(num_found={nf}) — dealer left unresolved")
-        return out
-    if complete:
-        _usable = sum(1 for _u, v, _y in items if is_plausible_vin(v))
-        if _usable < max(1, int(len(items) * 0.5)):
-            rate = _mc_apply_by_url(out, [(u, v) for u, v, _ in items], urls_s)
-            if rate is None and hasattr(session, "last_error"):
-                session.last_error = (f"{domain}: no VINs in the report URLs and the live "
-                                      f"listing links didn't match either - left unresolved")
-            return out
-        if cache_out is not None:
-            cache_out[domain] = {"active": set(vins), "absent": set(),
-                                 "complete": True}
-        _mc_apply(out, [(u, v) for u, v, _ in items], vins, True)
-        return out
-
-    # Big dealer: tier by vehicle age.
     try:
-        current_year = datetime.datetime.now().year
+        return cast(v)
     except Exception:
-        current_year = max((int(y) for _, _, y in items if str(y).isdigit()), default=2025)
-    recent_cut = current_year - 2   # newest 3 model years -> individual
-    mid_cut = current_year - 9       # 4-9 years old -> mid band; older -> old band
+        return default
 
-    recent = defaultdict(list)   # "year" -> [(url, vin)]
-    mid_items = []               # [(url, vin, year_int)]
-    old_items = []
-    for url, vin, year in items:
-        if not (year and str(year).isdigit()):
-            continue   # no reliable year on a >cap dealer -> leave unresolved (rare)
-        y = int(year)
-        if y >= recent_cut:
-            recent[str(y)].append((url, vin))
-        elif y >= mid_cut:
-            mid_items.append((url, vin, y))
-        else:
-            old_items.append((url, vin, y))
+ENGINE_CONFIG = EngineConfig(
+    marketcheck_key=get_marketcheck_key() or None,
+    marketcheck_endpoint=MC_ENDPOINT,
+    page_size=MC_PAGE_SIZE,
+    page_cap=MC_PAGE_CAP,
+    budget=MC_BUDGET,
+    monthly_cap=MC_MONTH_CAP,
+    cache_days=MC_CACHE_DAYS,
+    auto_continue=MC_AUTO_CONTINUE,
+    min_unresolved=MC_MIN_UNRESOLVED,
+    # Per-domain politeness (new): at most 4 requests in flight per dealer site,
+    # 0.15s apart, and a site that blocks 8 checks in a row is left alone.
+    max_workers=_scan_setting("SCAN_MAX_WORKERS", 30) or 30,
+    per_domain_concurrency=_scan_setting("SCAN_PER_DOMAIN_CONCURRENCY", 4),
+    per_domain_min_gap_seconds=_scan_setting("SCAN_PER_DOMAIN_MIN_GAP_SECONDS", 0.15, float) or 0.0,
+    blocked_domain_breaker=_scan_setting("SCAN_BLOCKED_DOMAIN_BREAKER", 8),
+)
 
-    for year, yr_items in recent.items():
-        _mc_resolve_year(domain, api_key, session, year, yr_items, out)
-    _mc_band(domain, api_key, session, mid_items, out)
-    _mc_band(domain, api_key, session, old_items, out)
-    return out
+def get_mc_store():
+    """
+    Where market lookups are counted (the monthly ledger) and remembered (the
+    dealer-inventory memory): Supabase when SUPABASE_URL and
+    SUPABASE_SERVICE_KEY are set, otherwise this process's memory.
+    Returns (store, persistent).
+    """
+    try:
+        _url = _find_secret(st.secrets, "SUPABASE_URL")
+        _key = _find_secret(st.secrets, "SUPABASE_SERVICE_KEY")
+    except Exception:
+        _url = _key = ""
+    if _url and _key:
+        return PostgrestStore(_url, _key), True
+    return shared_memory_store(), False
+
+MC_STORE, MC_STORE_PERSISTENT = get_mc_store()
+
+# What the engine finds out during a scan (dealer names and VINs read off the
+# pages) is fresh for every run of this script, as it was when those lived in
+# this file's globals.
+ENGINE_STATE = new_state(
+    dealer_display_names=st.session_state.get("dealer_display_names"),
+    dealer_group_flags=st.session_state.get("dealer_group_flags"),
+    config=ENGINE_CONFIG)
+
+
 
 def build_all_vin_status(vdp_urls, session):
     """
@@ -4173,322 +2340,6 @@ def scan_url(url, session, ignored_domains, ignore_lock, vin_status=None):
             ignored_domains.add(domain)
     return "ERROR (Inventory Unavailable)"
 
-# --- THE UNIVERSAL VISUAL SCRAPER ---------------------------------------
-# VIN markers on a VDP, most authoritative first. A page usually repeats its
-# own vehicle's VIN in several of these; "similar vehicles" blocks mention
-# other VINs once or twice, so frequency breaks ties in the fallback.
-_VIN_PATTERNS = [
-    r'vehicleIdentificationNumber["\']?\s*[:=]\s*["\']([A-HJ-NPR-Z0-9]{17})["\']',
-    r'data-vin\s*=\s*["\']([A-HJ-NPR-Z0-9]{17})["\']',
-    r'["\']vin["\']\s*:\s*["\']([A-HJ-NPR-Z0-9]{17})["\']',
-    r'\bVIN\b[\s:#]*([A-HJ-NPR-Z0-9]{17})\b',
-]
-
-# Dealer names read off the dealers' own pages during the scan (domain -> name).
-HARVESTED_DEALER_NAMES = {}
-
-_GENERIC_NAMES = {"home", "homepage", "new inventory", "used inventory", "inventory",
-                  "vehicle details", "dealer.com", "dealer inspire", "dealerinspire",
-                  "cars.com", "dealeron", "page not found", "404", "search results"}
-_DEALER_TYPES = {"autodealer", "automotivebusiness", "localbusiness", "organization",
-                 "cardealer", "autorepair"}
-
-def _name_matches_domain(name, domain):
-    """A real dealer name shares a distinctive word with its own domain
-    ("Ted Britt Ford of Chantilly" ~ tedbrittchantilly.com). Stops us picking up
-    a platform name, an OEM name, or page furniture instead."""
-    core = re.sub(r'[^a-z0-9]', '', domain.split('.')[0].lower())
-    # 4+ letter words, plus route/highway numbers ("Ford of 495", "Route 22 Honda").
-    words = [w for w in re.findall(r'[a-z0-9]+', name.lower())
-             if len(w) >= 4 or (w.isdigit() and len(w) >= 2)]
-    skip = {"ford", "chevrolet", "toyota", "honda", "nissan", "lincoln", "acura", "lexus",
-            "subaru", "hyundai", "mazda", "dodge", "chrysler", "jeep", "cadillac", "buick",
-            "motors", "auto", "automotive", "group", "cars", "sales", "dealer", "dealership"}
-    return any(w in core for w in words if w not in skip)
-
-def _clean_dealer_name(n):
-    n = re.sub(r'\s+', ' ', str(n or '')).strip(' |-–—:')
-    # Vehicle pages often append the VIN or a stock number to the dealer name in
-    # the title ("Ted Britt Chevrolet 2GC4KME76T1206960"). Drop any token that
-    # mixes letters and digits and is 6+ characters long — no real dealer name
-    # has one ("Route 1 Toyota" and "Ford of 495" are unaffected).
-    toks = [t for t in n.split(' ')
-            if not (len(t) >= 6 and re.search(r'\d', t) and re.search(r'[A-Za-z]', t))]
-    n = ' '.join(toks).strip(' |-–—:#')
-    n = re.sub(r'\s*(?:stock|stk|vin)\s*#?\s*$', '', n, flags=re.IGNORECASE).strip(' |-–—:#')
-    if n.isupper() and len(n) > 4:
-        n = n.title()
-    return n
-
-_GENERIC_NAME_WORDS = {
-    'of', 'the', 'and', 'auto', 'autos', 'automotive', 'motor', 'motors', 'group', 'dealer',
-    'dealers', 'dealership', 'dealerships', 'cars', 'car', 'sales', 'center', 'superstore',
-    'inc', 'llc', 'company', 'family', 'store', 'stores', 'mall', 'world', 'country', 'truck',
-    'trucks', 'collision', 'service', 'certified', 'preowned', 'pre', 'owned', 'chevy',
-}
-
-def _name_fits_domain_strict(name, domain):
-    """For names read off VEHICLE pages: every distinctive word must appear in
-    the site's own domain. A group or sister-store page can carry the seller
-    markup of another rooftop ('Ted Britt Ford of Chantilly' on
-    tedbrittfairfax.com); that must not become this site's name."""
-    core = re.sub(r'[^a-z0-9]', '', str(domain).split('.')[0].lower())
-    brands = {b.lower() for b in _BRAND_WORDS}
-    for w in re.findall(r'[a-z0-9]+', str(name).lower()):
-        if len(w) < 4 or w in _GENERIC_NAME_WORDS or w in brands:
-            continue
-        if w not in core:
-            return False
-    return True
-
-_LISTING_NAME_RE = re.compile(
-    r"(?i)(\b(19|20)\d{2}\b|\bfor sale\b|^\s*(used|pre[- ]?owned|certified pre[- ]?owned|cpo)\b|"
-    r"^\s*new\s+(19|20)\d{2}\b|\bvin\b|\bstock\s*#|\bmsrp\b)")
-
-def _looks_like_listing(name):
-    """'Used 2026 Dodge Charger For Sale Baltimore MD' is a vehicle page's
-    title, not a dealership name."""
-    return bool(_LISTING_NAME_RE.search(str(name or '')))
-
-def harvest_dealer_name_from_html(text, soup, domain, allow_title=True):
-    """
-    The dealership's own name from its page, most authoritative source first:
-    schema.org dealer/seller markup, then og:site_name, then the <title>.
-    allow_title=False for vehicle pages: their <title> describes the vehicle
-    ("Used 2026 Dodge Charger For Sale Baltimore MD"), so only site-wide markup
-    is trusted there; the homepage pass may use the title.
-    Returns a validated name or None — never a guess.
-    """
-    cands = []
-    try:
-        if soup is not None:
-            for tag in soup.find_all('script', type='application/ld+json'):
-                try:
-                    blob = json.loads(tag.string or tag.get_text() or '')
-                except Exception:
-                    continue
-                stack = blob if isinstance(blob, list) else [blob]
-                while stack:
-                    node = stack.pop()
-                    if isinstance(node, list):
-                        stack.extend(node); continue
-                    if not isinstance(node, dict):
-                        continue
-                    t = node.get('@type')
-                    types = {str(x).lower() for x in (t if isinstance(t, list) else [t])}
-                    if types & _DEALER_TYPES and node.get('name'):
-                        cands.append(node['name'])
-                    for k in ('seller', 'offers', '@graph', 'provider', 'brand'):
-                        if k in node:
-                            stack.append(node[k])
-            og = soup.find('meta', attrs={'property': 'og:site_name'})
-            if og and og.get('content'):
-                cands.append(og['content'])
-            if allow_title and soup.title and soup.title.string:
-                for seg in re.split(r'\s[|\-–—:]\s', soup.title.string):
-                    cands.append(seg)
-    except Exception:
-        pass
-    # Pick the candidate that explains the MOST of the domain, not merely the
-    # first one sharing a word with it: in "Commercial Trucks | Ted Britt Truck
-    # Center" both touch tedbritttrucks.com, but only the second is the name.
-    core = re.sub(r'[^a-z0-9]', '', domain.split('.')[0].lower())
-    best, best_score = None, 0
-    for c in cands:
-        n = _clean_dealer_name(c)
-        low = n.lower()
-        if not (3 <= len(n) <= 60) or low in _GENERIC_NAMES or '.com' in low or 'www.' in low:
-            continue
-        if _looks_like_listing(n):
-            continue
-        if not allow_title and not _name_fits_domain_strict(n, domain):
-            continue
-        if not _name_matches_domain(n, domain):
-            continue
-        score = sum(len(w) for w in re.findall(r'[a-z0-9]+', low) if len(w) >= 3 and w in core)
-        if score > best_score:          # strict: earlier (more authoritative) wins ties
-            best, best_score = n, score
-    return best
-
-def harvest_vin_from_html(text, soup=None):
-    """
-    Pull the vehicle's VIN out of a VDP's HTML. Used for dealer platforms whose
-    URLs carry a page ID instead of a VIN, so the report can still show one.
-    Returns a validated VIN or None — never a guess.
-    """
-    try:
-        for pat in _VIN_PATTERNS:
-            for m in re.finditer(pat, text, re.IGNORECASE):
-                cand = m.group(1).upper()
-                if is_plausible_vin(cand):
-                    return cand
-        # Fallback: the most-repeated plausible VIN on the page, which is the
-        # page's own vehicle. A single lone hit is accepted; a tie is not.
-        counts = {}
-        for m in re.finditer(r'\b([A-HJ-NPR-Z0-9]{17})\b', text.upper()):
-            c = m.group(1)
-            if is_plausible_vin(c):
-                counts[c] = counts.get(c, 0) + 1
-        if not counts:
-            return None
-        ranked = sorted(counts.items(), key=lambda kv: -kv[1])
-        if len(ranked) == 1 or ranked[0][1] > ranked[1][1]:
-            return ranked[0][0]
-    except Exception:
-        pass
-    return None
-
-def clean_scan_url(url):
-    """Repair links the attribution export sometimes mangles before checking
-    them, so a broken link never reads as a 'sold' car:
-      - the dealer's address doubled ("https://site.com/https:/site.com/inventory/...")
-      - ad-tracking text encoded into the path ("...-5fnyg1h45tb076802%3F_gl%3D1*...&gclid...")"""
-    u = str(url).strip()
-    starts = [m.start() for m in re.finditer(r'https?:/', u, flags=re.I)]
-    if len(starts) > 1:
-        u = u[starts[-1]:]
-    u = re.sub(r'^(https?:)/(?!/)', r'\1//', u, flags=re.I)
-    i = u.lower().find('%3f')                 # an encoded "?" = tracking junk in the path
-    if i > 0:
-        u = u[:i]
-    return u.split('#')[0]
-
-# Sold messages the NabThat platform shows ON the vehicle page (it stays up,
-# HTTP 200, price removed). Matched only in text a visitor can see - never inside
-# scripts or templates, where an available car's page may carry the message pre-loaded.
-VISIBLE_SOLD_PHRASES = (
-    "no longer in stock",                 # NabThat: "Sorry, the vehicle is no longer in stock."
-    "no longer in our inventory",
-    "this vehicle has sold",
-    "this vehicle has been sold",
-    "has already been sold",
-    "vehicle is no longer available",
-)
-
-def _visible_text_lower(html_lower):
-    t = re.sub(r'<(script|style|noscript|template)\b.*?</\1\s*>', ' ', html_lower, flags=re.S)
-    t = re.sub(r'<[^>]+>', ' ', t)
-    return re.sub(r'\s+', ' ', t)
-
-def check_universal_status(url, session):
-    url = clean_scan_url(url) # STRIP INVISIBLE SPACES + REPAIR MANGLED EXPORT LINKS
-    year = get_year(url)
-    vin = extract_vin(url)
-    if not year: return "N/A"
-
-    # WAF EVASION HEADERS
-    user_agents = [
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:123.0) Gecko/20100101 Firefox/123.0'
-    ]
-
-    try:
-        headers = {
-            'User-Agent': random.choice(user_agents),
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.5',
-            'Connection': 'keep-alive',
-            'Upgrade-Insecure-Requests': '1',
-            'Sec-Fetch-Dest': 'document',
-            'Sec-Fetch-Mode': 'navigate',
-            'Sec-Fetch-Site': 'none',
-            'Sec-Fetch-User': '?1'
-        }
-
-        response = session.get(url, headers=headers, timeout=5, allow_redirects=True)
-
-        if response.status_code in [403, 406, 429]:
-            return f"ERROR (Website Firewall Blocked Scan: {response.status_code})"
-            
-        if response.status_code in [404, 410]:
-            return "SOLD (404 Error)"
-            
-        orig_base = url.lower().split('?')[0].rstrip('/').replace('https://', '').replace('http://', '').replace('www.', '')
-        final_base = response.url.lower().split('?')[0].rstrip('/').replace('https://', '').replace('http://', '').replace('www.', '')
-        
-        if orig_base != final_base:
-            if vin != "N/A" and vin.lower() not in final_base: return "SOLD (HTTP Redirect)"
-            if year not in final_base: return "SOLD (HTTP Redirect)"
-
-        text = response.text 
-        text_lower = text.lower()
-        soup = BeautifulSoup(text, 'html.parser')
-        page_title = soup.title.string.strip().lower() if soup.title else ""
-
-        # The dealership's own name, read once per domain from a page we already
-        # fetched — so reports show the name the dealer uses, not a URL slug.
-        try:
-            _dom = _dealer_domain(url)
-            if _dom and (_dom not in HARVESTED_DEALER_NAMES
-                         or _looks_like_listing(HARVESTED_DEALER_NAMES[_dom])):
-                _nm = harvest_dealer_name_from_html(text, soup, _dom, allow_title=False)
-                if _nm:
-                    HARVESTED_DEALER_NAMES[_dom] = _nm
-        except Exception:
-            pass
-
-        # This dealer's links don't carry a VIN: take it off the page itself so
-        # the report can still show one. Done before the status checks so a
-        # vehicle sold behind an "out of stock" overlay gets its VIN too.
-        if vin == "N/A":
-            found_vin = harvest_vin_from_html(text, soup)
-            if found_vin:
-                HARVESTED_VINS[_vin_key(url)] = found_vin
-        
-        # --- SOFT-SOLD / OVERLAY / JSON SCANNER ---
-        soft_sold_phrases = [
-            "no longer available",
-            "this vehicle is sold",
-            "vehicle has been sold",
-            "currently out of stock",
-            "schema.org/outofstock",     
-            "schema.org/soldout",        
-            '"inventorystatus":"sold"',  
-            '"inventorystatus": "sold"', 
-            '"vehiclestatus":"sold"',    
-            '"vehiclestatus": "sold"',
-            '"isavailable":false',
-            '"isavailable": false'
-        ]
-        if any(phrase in text_lower for phrase in soft_sold_phrases):
-            return "SOLD (Out of Stock Overlay)"
-        # Scoped to the NabThat platform (footer links nabthat.com), where sold
-        # cars stay up as normal pages. Every other dealer site is checked
-        # exactly as before, so their reports don't shift.
-        if 'nabthat' in text_lower:
-            _visible = _visible_text_lower(text_lower)
-            if any(phrase in _visible for phrase in VISIBLE_SOLD_PHRASES):
-                return "SOLD (No Longer in Stock)"
-        # ----------------------------------------
-        
-        bot_titles = ['just a moment', 'attention required', 'verify you are human', 'access denied', 'pardon our interruption', 'security check']
-        if any(b in page_title for b in bot_titles): return "ERROR (Cloudflare Bot Block)"
-            
-        meta_refresh = soup.find('meta', attrs={'http-equiv': re.compile(r'^refresh$', re.I)})
-        if meta_refresh and meta_refresh.get('content'):
-            content = meta_refresh['content']
-            match = re.search(r'url=([^"\'>\s]+)', content, re.IGNORECASE)
-            if match:
-                meta_url = match.group(1).lower()
-                if vin != "N/A" and vin.lower() not in meta_url:
-                    return "SOLD (Meta Refresh Redirect)"
-                    
-        js_redirects = re.findall(r'window\.location\.(?:replace|href|assign)\s*=\s*["\']([^"\'>]+)["\']', text, re.IGNORECASE)
-        for js_url in js_redirects:
-            if vin != "N/A" and vin.lower() not in js_url.lower():
-                return "SOLD (JS Redirect)"
-
-        if 'not found' in page_title or '404' in page_title or 'error' in page_title: return "SOLD (Page Not Found)"
-            
-        search_indicators = ['search', 'results', 'all vehicles', 'inventory']
-        if any(x in page_title for x in search_indicators) and year not in page_title: return "SOLD (Soft Redirect)"
-            
-        return "Available"
-        
-    except requests.exceptions.Timeout: return "ERROR (Timeout)"
-    except requests.exceptions.ConnectionError: return "ERROR (Connection Blocked)"
-    except Exception as e: return "Available"
 
 
 # --- UI DASHBOARD ---
@@ -4523,7 +2374,7 @@ def _fail_build(message, admin_detail=None):
 
 def _start_build():
     st.session_state['_scan_job'] = {'file': _file_sig(st.session_state.get('csv_upload')),
-                                     'attempts': 0}
+                                     'attempts': 0, 'id': uuid.uuid4().hex}
     st.session_state['_scan_partial'] = {}
 
 _scan_job = st.session_state.get('_scan_job')
@@ -4703,63 +2554,20 @@ if run_analysis_clicked:
                         "**Build Inventory Impact Report** again and keep this tab open until it's done.")
         df_raw = pd.read_csv(uploaded_file)
         uploaded_file.seek(0)
-    
-        url_col = 'Page Url' if 'Page Url' in df_raw.columns else 'Page URL' if 'Page URL' in df_raw.columns else df_raw.columns[0]
-        df_raw.rename(columns={url_col: 'Page Url'}, inplace=True)
 
-        # Visits column: the Unified Dashboard exports "Attributed Unique Visitors",
-        # but merged/rebuilt files often use another header ("Unique Visits" etc.).
-        # Detect it by name, then fall back to the first numeric column.
-        if 'Attributed Unique Visitors' not in df_raw.columns:
-            _visit_col = None
-            _aliases = ['unique visits', 'unique visitors', 'attributed unique visits',
-                        'attributed visitors', 'attributed visits', 'visits', 'visitors',
-                        'total visits', 'sessions', 'unique page visits', 'page views']
-            _lookup = {str(c).strip().lower(): c for c in df_raw.columns}
-            for _a in _aliases:
-                if _a in _lookup:
-                    _visit_col = _lookup[_a]
-                    break
-            if _visit_col is None:
-                for _c in df_raw.columns:
-                    if _c == 'Page Url':
-                        continue
-                    _test = pd.to_numeric(
-                        df_raw[_c].astype(str).str.replace(r'[,\s]', '', regex=True),
-                        errors='coerce')
-                    if _test.notna().sum() >= max(1, int(len(df_raw) * 0.8)):
-                        _visit_col = _c
-                        break
-            if _visit_col is None:
-                _fail_build("❌ Couldn't find a visits column in this CSV. Expected "
-                            "**Attributed Unique Visitors** (or Unique Visits / Visitors). "
-                            f"Columns found: {', '.join(str(c) for c in df_raw.columns)[:300]}")
-            df_raw.rename(columns={_visit_col: 'Attributed Unique Visitors'}, inplace=True)
-            if str(_visit_col) != 'Attributed Unique Visitors':
-                st.caption(f"Using **{_visit_col}** as the visits column.")
-
-        # Numbers may carry thousands separators or come from projected/merged data.
-        df_raw['Attributed Unique Visitors'] = pd.to_numeric(
-            df_raw['Attributed Unique Visitors'].astype(str).str.replace(r'[,\s]', '', regex=True),
-            errors='coerce').fillna(0).round().astype(int)
-    
-        df_raw = df_raw.dropna(subset=['Page Url'])
-        df_raw = df_raw[df_raw['Page Url'].astype(str).str.strip() != '']
-        _ads = df_raw['Page Url'].map(is_ad_tracker_url)
-        if _ads.any():
-            st.caption(f"ℹ️ Left out {int(_ads.sum())} ad-tracking row(s) - not dealer pages.")
-            df_raw = df_raw[~_ads]
-    
-        df_raw['Category'] = df_raw['Page Url'].apply(categorize)
-        _landing = model_landing_mask(df_raw)          # model brochure pages aren't vehicles
-        if _landing.any():
-            df_raw.loc[_landing, 'Category'] = 'Other'
-    
-        unique_domains_list = df_raw['Page Url'].apply(lambda x: urlparse(str(x)).netloc.replace('www.', '').lower()).unique()
-        unique_domains_list = [d for d in unique_domains_list if d]
-        is_multi_dealer = len(unique_domains_list) > 1
-    
-        df_raw['Dealer'] = df_raw['Page Url'].apply(lambda x: dealer_display_name(x, is_multi_dealer)) 
+        # Find the URL and visits columns, drop ad-tracker rows, categorize.
+        try:
+            _prep = prepare_page_visits(df_raw)
+        except VisitsColumnNotFound as _nf:
+            _fail_build("❌ Couldn't find a visits column in this CSV. Expected "
+                        "**Attributed Unique Visitors** (or Unique Visits / Visitors). "
+                        f"Columns found: {', '.join(_nf.columns)[:300]}")
+        if _prep.visit_column:
+            st.caption(f"Using **{_prep.visit_column}** as the visits column.")
+        if _prep.ad_rows_dropped:
+            st.caption(f"ℹ️ Left out {_prep.ad_rows_dropped} ad-tracking row(s) - not dealer pages.")
+        df_raw = _prep.rows
+        is_multi_dealer = _prep.is_multi_dealer
         vdp_urls = df_raw[df_raw['Category'] == 'VDP']['Page Url'].tolist()
     
         _partial = st.session_state.setdefault('_scan_partial', {})
@@ -4779,11 +2587,6 @@ if run_analysis_clicked:
         session.mount('https://', adapter)
         session.mount('http://', adapter)
     
-        # Per-run blacklist of domains whose API blocked us (403/401/429). Once a
-        # domain lands here, every remaining VDP for it skips the API entirely.
-        ignored_domains = set()
-        ignore_lock = threading.Lock()
-
         # Resolve vaulted dealers' inventory in bulk before the per-car scan.
         if 'vin_status' in _partial:
             vin_status = _partial['vin_status']
@@ -4792,267 +2595,91 @@ if run_analysis_clicked:
                 vin_status = build_all_vin_status(vdp_urls, session)
             _partial['vin_status'] = vin_status
 
-        _todo = [u for u in dict.fromkeys(vdp_urls) if u not in vdp_results]
-        total_urls = len(vdp_urls)
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=30)
-        future_to_url = {
-            executor.submit(scan_url, url, session, ignored_domains, ignore_lock, vin_status): url
-            for url in _todo
-        }
-        # Update the progress bar at most ~100 times, not once per URL — on a
-        # 1,000+ car report, per-URL updates flood the UI and slow the run.
-        progress_step = max(1, total_urls // 100)
-        try:
-            for i, future in enumerate(concurrent.futures.as_completed(future_to_url)):
-                url = future_to_url[future]
-                try:
-                    vdp_results[url] = future.result()
-                except Exception:
-                    # A single malformed URL must never abort a large report.
-                    vdp_results[url] = "ERROR (Scan Failed)"
-                n_done = _done + i + 1
-                if n_done % progress_step == 0 or n_done == total_urls:
-                    progress_bar.progress(min(n_done / total_urls, 1.0))
-        finally:
-            # If the page restarts mid-scan, keep whatever already finished and drop
-            # the queued work so the restart is immediate (it used to wait for every
-            # remaining vehicle, then throw the results away).
-            for _f, _u in future_to_url.items():
-                if _u not in vdp_results and _f.done() and not _f.cancelled():
-                    try:
-                        vdp_results[_u] = _f.result()
-                    except Exception:
-                        pass
-            executor.shutdown(wait=False, cancel_futures=True)
+        # The scan itself (page checks, market lookups, the analysed frame) is
+        # the shared engine's run_scan. Pages already checked are in
+        # vdp_results, so a restart never fetches them again.
+        _mc_note = st.empty()
+        def _scan_progress(done, total, message):
+            if message:
+                _mc_note.caption(message)
+            elif total:
+                progress_bar.progress(min(done / total, 1.0))
 
-        # --- EXTERNAL FALLBACK: resolve anything the normal scan couldn't ------
-        # Locked dealers (API rejected + firewall-blocked) leave "ERROR" results.
-        # If a MarketCheck key is set, resolve those via MarketCheck's daily inventory.
-        mc_calls_used = 0
-        mc_key = get_marketcheck_key()
-        mc_by_domain = defaultdict(list)   # domain -> [(url, vin)]
-        for url, res in vdp_results.items():
-            if str(res).startswith("ERROR") and "No VIN" not in str(res):
-                v = extract_vin(url)
-                # Vehicles without a readable VIN are still included: dealers whose
-                # VDP links carry page IDs instead of VINs are resolved by matching
-                # those links against the live listings (see _mc_apply_by_url).
-                dom = urlparse(str(url)).netloc.replace('www.', '').lower()
-                mc_by_domain[dom].append((url, v))
+        _scan = run_scan(df_raw, config=ENGINE_CONFIG, store=MC_STORE,
+                         session_factory=lambda: session, vin_status=vin_status,
+                         progress=_scan_progress, page_cache=vdp_results,
+                         page_checker=scan_url, state=ENGINE_STATE,
+                         app="auto-analyst", job_id=_scan_job.get('id'))
+        _sum = _scan.summary
+        _mc = _sum.marketcheck
+        mc_calls_used = _mc.calls_used
 
-        # Blocked-site signature check: only dealers with MC_MIN_UNRESOLVED or more
-        # unchecked vehicles qualify — a handful of stragglers on an otherwise
-        # healthy site is scan noise, not a blocked website.
-        skipped_stragglers = sum(len(its) for d, its in mc_by_domain.items()
-                                 if len(its) < MC_MIN_UNRESOLVED)
-        mc_by_domain = defaultdict(list, {d: its for d, its in mc_by_domain.items()
-                                          if len(its) >= MC_MIN_UNRESOLVED})
-        if skipped_stragglers:
-            st.caption(f"ℹ️ {skipped_stragglers} vehicle(s) on otherwise-healthy dealer sites "
+        if _sum.pages_skipped:
+            st.caption(f"ℹ️ {len(_sum.breaker_tripped)} dealer site(s) blocked "
+                       f"{ENGINE_CONFIG.blocked_domain_breaker} checks in a row, so their remaining "
+                       f"{_sum.pages_skipped} page(s) were not requested.")
+        if _sum.skipped_stragglers:
+            st.caption(f"ℹ️ {_sum.skipped_stragglers} vehicle(s) on otherwise-healthy dealer sites "
                        f"couldn't be checked and were left as-is (below the "
                        f"{MC_MIN_UNRESOLVED}-vehicle threshold for market lookups).")
-        if mc_by_domain:   # there are locked cars to try to rescue
-            if not mc_key:
-                st.info("A few dealers couldn't be scanned directly. To resolve them, "
-                        "the market-inventory lookup needs to be set up in settings.")
+        if _mc.status == "no_key":
+            st.info("A few dealers couldn't be scanned directly. To resolve them, "
+                    "the market-inventory lookup needs to be set up in settings.")
+        elif _mc.status == "ledger_unavailable":
+            st.warning("Market lookups were skipped: this month's lookup count couldn't be read, "
+                       "so nothing was spent. The affected vehicles are left unresolved.")
+        elif _mc.status == "ran":
+            resolved, leftover, stop_reason = _mc.resolved, _mc.leftover, _mc.stop_reason
+            st.info(f"{len(_mc.domains)} dealer(s) with {_mc.total_unresolved} vehicle(s) need the "
+                    f"market-inventory lookup — this run will use at most {MC_BUDGET} lookups.")
+            if _mc.cache_hits:
+                st.caption(f"🗂️ {_mc.cache_hits} vehicle(s) resolved from the dealer-inventory "
+                           f"memory — 0 lookups spent.")
+            if _mc.passes > 1:
+                st.caption(f"🔁 Large dealer detected: lookups continued automatically across "
+                           f"{_mc.passes} budget passes ({mc_calls_used} total lookups).")
+            if not MC_STORE_PERSISTENT:
+                st.caption("ℹ️ Lookup memory isn't set up in settings (SUPABASE_URL / "
+                           "SUPABASE_SERVICE_KEY), so these answers are remembered only until "
+                           "the app restarts.")
+            err_detail = _mc.last_error if (_mc.last_error and is_admin()) else None
+            if stop_reason == "limit":
+                st.warning(f"The market-inventory service declined further lookups (monthly "
+                           f"plan limit reached, or the key needs attention). Resolved "
+                           f"{resolved} vehicle(s) before stopping; {leftover} left unresolved."
+                           + (f" Last response — {err_detail}" if err_detail else ""))
+            elif stop_reason == "budget":
+                st.warning(f"Reached this run's market-lookup budget of {MC_BUDGET}. Resolved "
+                           f"{resolved} vehicle(s); {leftover} left unresolved. The budget can "
+                           f"be raised in settings if needed.")
+            elif stop_reason == "monthly":
+                st.warning(f"Paused market lookups: the month-wide cap of {MC_MONTH_CAP} "
+                           f"(MARKETCHECK_MONTHLY_CAP) is reached. Resolved {resolved} "
+                           f"vehicle(s); {leftover} left unresolved this run.")
+            elif stop_reason == "errors":
+                st.warning(f"The market-inventory lookup stopped after repeated errors. "
+                           f"Resolved {resolved} vehicle(s); {leftover} left unresolved."
+                           + (f" Last error — {err_detail}" if err_detail else ""))
+            elif resolved:
+                st.success(f"✅ Resolved {resolved} additional vehicle(s) from live market "
+                           f"inventory ({mc_calls_used} lookups used).")
+                if err_detail:
+                    st.caption(f"⚠️ Some lookups fell back to a slower method — last error: "
+                               f"{err_detail}")
+            elif err_detail:
+                st.error(f"Market-inventory lookups are failing — {leftover} vehicle(s) left "
+                         f"unresolved. Last error — {err_detail}")
             else:
-                total_unres = sum(len(v) for v in mc_by_domain.values())
-                st.info(f"{len(mc_by_domain)} dealer(s) with {total_unres} vehicle(s) need the "
-                        f"market-inventory lookup — this run will use at most {MC_BUDGET} lookups.")
-                MC_AUTO_PASSES = 4 if MC_AUTO_CONTINUE else 1
-                month_base = st.session_state.get('mc_month_usage') or 0
-                resolved = 0
-                stop_reason = None
-                cache_hits = 0
-                mc_cache_out = {}
-                mc_cache = {}
-                if MC_CACHE_DAYS > 0 and gsheets_conn is not None:
-                    mc_cache = _mc_cache_load(gsheets_conn)
-                total_calls = 0
-                pending = {dom: list(its) for dom, its in mc_by_domain.items()}
-                gov = None
-                mc_pass = 0
-                for mc_pass in range(MC_AUTO_PASSES):
-                    gov = _MCGovernor(session, MC_BUDGET,
-                                      month_used=month_base + total_calls,
-                                      month_cap=MC_MONTH_CAP)
-                    stop_reason = None
-                    pass_start_resolved = resolved
-                    try:
-                        if mc_pass == 0:
-                            # Cheap reachability probe (1 call): a bad key or exhausted
-                            # plan halts here with a clear reason instead of failing
-                            # silently. Skipped when the dealer-inventory memory covers
-                            # every vehicle — a fully-cached repeat costs ZERO lookups.
-                            needs_live = False
-                            for _dom, _its in pending.items():
-                                _c = mc_cache.get(_dom)
-                                if _c is None or _c["age"] > MC_CACHE_DAYS:
-                                    needs_live = True
-                                    break
-                                if not _c["complete"]:
-                                    for _u, _v in _its:
-                                        _vv = str(_v).upper().strip()
-                                        if _vv not in _c["active"] and _vv not in _c["absent"]:
-                                            needs_live = True
-                                            break
-                                if needs_live:
-                                    break
-                            if needs_live:
-                                gov.get("https://api.marketcheck.com/v2/search/car/active",
-                                        params={"api_key": mc_key, "source": next(iter(pending)), "rows": "1"},
-                                        timeout=15)
-                        spin_msg = ("Checking remaining vehicles against live market inventory..."
-                                    if mc_pass == 0 else
-                                    f"Large dealer: continuing lookups automatically (pass {mc_pass + 1})...")
-                        with st.spinner(spin_msg):
-                            # Smallest dealers first: they're the cheapest to finish, so a
-                            # tight budget fully resolves as many dealers as possible
-                            # before it runs out (whole dealers beat everyone-half-done).
-                            for dom, items in sorted(pending.items(), key=lambda kv: len(kv[1])):
-                                cached = mc_cache.get(dom)
-                                if cached is not None and cached["age"] <= MC_CACHE_DAYS:
-                                    # Serve everything the memory knows at zero cost.
-                                    live_items = []
-                                    for url, v in items:
-                                        vv = str(v).upper().strip()
-                                        if vv in cached["active"]:
-                                            vdp_results[url] = "Available"
-                                        elif cached["complete"] or vv in cached["absent"]:
-                                            vdp_results[url] = "SOLD (Not in Market Inventory)"
-                                        else:
-                                            live_items.append((url, v))
-                                            continue
-                                        resolved += 1
-                                        cache_hits += 1
-                                    if not live_items:
-                                        continue
-                                    items = live_items   # only unknowns go to live lookups
-                                year_items = [(url, v, get_year(url)) for url, v in items]
-                                dom_out = {}
-                                try:
-                                    resolve_dealer_marketcheck(dom, year_items, mc_key, gov,
-                                                               cache_out=mc_cache_out,
-                                                               out=dom_out)
-                                finally:
-                                    # A governor stop mid-dealer must never discard the
-                                    # answers already collected for this dealer.
-                                    for url, status in dom_out.items():
-                                        vdp_results[url] = status
-                                        resolved += 1
-                    except _MCStop as stop:
-                        stop_reason = stop.reason
-                    total_calls += gov.count
-                    # Anything still unresolved rolls into the next pass.
-                    new_pending = {}
-                    for dom, its in pending.items():
-                        left = [(url, v) for url, v in its
-                                if str(vdp_results.get(url, "ERROR")).startswith("ERROR")]
-                        if left:
-                            new_pending[dom] = left
-                    pending = new_pending
-                    if not pending:
-                        break                       # everything resolved
-                    if stop_reason != "budget":
-                        break                       # real halt (limit/errors/monthly)
-                    if resolved == pass_start_resolved:
-                        break                       # zero progress: never loop-burn
-                mc_calls_used = total_calls
-                leftover = total_unres - resolved
-                if mc_cache_out and MC_CACHE_DAYS > 0 and gsheets_conn is not None:
-                    _mc_cache_save(gsheets_conn, mc_cache_out, max_age_days=MC_CACHE_DAYS)
-                if cache_hits:
-                    st.caption(f"🗂️ {cache_hits} vehicle(s) resolved from the dealer-inventory "
-                               f"memory (snapshots under {MC_CACHE_DAYS} days old) — 0 lookups spent.")
-                if mc_pass > 0:
-                    st.caption(f"🔁 Large dealer detected: lookups continued automatically across "
-                               f"{mc_pass + 1} budget passes ({mc_calls_used} total lookups).")
-                err_detail = getattr(gov, "last_error", None)
-                err_detail = redact_secrets(err_detail) if (err_detail and is_admin()) else None
-                if stop_reason == "limit":
-                    st.warning(f"The market-inventory service declined further lookups (monthly "
-                               f"plan limit reached, or the key needs attention). Resolved "
-                               f"{resolved} vehicle(s) before stopping; {leftover} left unresolved."
-                               + (f" Last response — {err_detail}" if err_detail else ""))
-                elif stop_reason == "budget":
-                    st.warning(f"Reached this run's market-lookup budget of {MC_BUDGET}. Resolved "
-                               f"{resolved} vehicle(s); {leftover} left unresolved. The budget can "
-                               f"be raised in settings if needed.")
-                elif stop_reason == "monthly":
-                    st.warning(f"Paused market lookups: the month-wide cap of {MC_MONTH_CAP} "
-                               f"(MARKETCHECK_MONTHLY_CAP) is reached. Resolved {resolved} "
-                               f"vehicle(s); {leftover} left unresolved this run.")
-                elif stop_reason == "errors":
-                    st.warning(f"The market-inventory lookup stopped after repeated errors. "
-                               f"Resolved {resolved} vehicle(s); {leftover} left unresolved."
-                               + (f" Last error — {err_detail}" if err_detail else ""))
-                elif resolved:
-                    st.success(f"✅ Resolved {resolved} additional vehicle(s) from live market "
-                               f"inventory ({mc_calls_used} lookups used).")
-                    if err_detail:
-                        st.caption(f"⚠️ Some lookups fell back to a slower method — last error: "
-                                   f"{err_detail}")
-                elif err_detail:
-                    st.error(f"Market-inventory lookups are failing — {leftover} vehicle(s) left "
-                             f"unresolved. Last error — {err_detail}")
-                else:
-                    st.info("A few dealers couldn't be matched in the market inventory.")
+                st.info("A few dealers couldn't be matched in the market inventory.")
 
-
-        # Names read off the dealers' own pages are only known after the scan.
-        try:
-            harvest_names_for_unnamed(df_raw['Page Url'].tolist(), session)
-        except Exception:
-            pass
-        try:
-            _name_map = resolve_dealer_names(df_raw['Page Url'].tolist(), is_multi_dealer)
-            df_raw['Dealer'] = df_raw['Page Url'].apply(
-                lambda u: _name_map.get(_dealer_domain(u)) or dealer_display_name(u, is_multi_dealer))
-        except Exception:
-            pass
-        df_raw['Sold_Status'] = df_raw['Page Url'].map(vdp_results).fillna('N/A')
-        df = df_raw.copy()
-    
-        df['Is Sold'] = df['Sold_Status'].str.startswith('SOLD')
-        df['Vehicle Name'] = df['Page Url'].apply(clean_name_universal)
-        df['VIN'] = df['Page Url'].apply(
-            lambda u: extract_vin(u) if extract_vin(u) != 'N/A'
-            else HARVESTED_VINS.get(_vin_key(u), 'N/A'))
-        df['Type'] = df['Page Url'].apply(extract_type)
-
-        # --- SANITY GUARD (data quality only): if nearly everything reads SOLD AND
-        # we couldn't read real VINs off this dealer's pages, the matching itself
-        # failed (e.g. a site whose VDP URLs carry page IDs rather than VINs) and
-        # the "sales" are false. Withhold those.
-        # NOTE: a high sold rate on its own is NOT an error — an older report
-        # naturally shows most cars sold. That case is handled by a dismissible
-        # advisory in the results view, and the data is left intact.
-        try:
-            _checked = df[df['Sold_Status'].astype(str).str.match(r'SOLD|Available')]
-            _dom_of = lambda u: urlparse(str(u)).netloc.replace('www.', '').lower()
-            for _dom, _grp in _checked.groupby(df['Page Url'].apply(_dom_of)):
-                if len(_grp) < 10:
-                    continue
-                _sold_rate = _grp['Sold_Status'].astype(str).str.startswith('SOLD').mean()
-                _bad_vins = (_grp['Page Url'].apply(extract_vin) == 'N/A').mean()
-                if _sold_rate >= 0.9 and _bad_vins > 0.5:
-                    _idx = df['Page Url'].apply(_dom_of) == _dom
-                    df.loc[_idx & df['Is Sold'], 'Sold_Status'] = 'ERROR (Verification Failed)'
-                    df.loc[_idx, 'Is Sold'] = False
-                    st.error(f"⚠️ **Results withheld for {_dom}.** {int(_sold_rate * 100)}% of "
-                             f"viewed vehicles came back as sold, and this dealer's vehicle "
-                             f"pages don't publish VINs we can match — so those \"sales\" can't "
-                             f"be verified. They're marked unverified rather than sold, so "
-                             f"nothing incorrect reaches a client. Please spot-check a few VDP "
-                             f"links and report this dealer so we can add support for it.")
-        except Exception:
-            pass
-    
-        vdp_mask = df['Category'] == 'VDP'
-        df.loc[vdp_mask, 'Category'] = df.loc[vdp_mask, 'Type'] + ' VDP'
-    
-        df['Est. Value'] = df.apply(estimate_value, axis=1)
-        df['Price Tier'] = df['Est. Value'].apply(get_price_tier)
+        for _w in _sum.withheld_domains:
+            st.error(f"⚠️ **Results withheld for {_w['domain']}.** {int(_w['sold_rate'] * 100)}% of "
+                     f"viewed vehicles came back as sold, and this dealer's vehicle "
+                     f"pages don't publish VINs we can match — so those \"sales\" can't "
+                     f"be verified. They're marked unverified rather than sold, so "
+                     f"nothing incorrect reaches a client. Please spot-check a few VDP "
+                     f"links and report this dealer so we can add support for it.")
+        df = _scan.df
     
         domain_count = df['Dealer'].nunique()
         eastern = pytz.timezone('US/Eastern')
@@ -5124,9 +2751,19 @@ if is_admin():
       st.markdown(f"**Per-report budget:** `{MC_BUDGET}` lookups")
       st.markdown(f"**Inventory page cap:** `{MC_PAGE_CAP}` rows")
       st.markdown(f"**Cars per lookup:** `{MC_PAGE_SIZE}`")
-      if isinstance(st.session_state.get('mc_month_usage'), int):
+      try:
+          _mc_month_now = MC_STORE.calls_this_month()
+      except Exception:
+          _mc_month_now = None
+      if isinstance(_mc_month_now, int):
           cap_note = f" of `{MC_MONTH_CAP}` cap" if MC_MONTH_CAP else ""
-          st.markdown(f"**Lookups this month:** `{st.session_state.mc_month_usage}`{cap_note} (from report log)")
+          st.markdown(f"**Lookups this month:** `{_mc_month_now}`{cap_note}")
+      else:
+          st.markdown("**Lookups this month:** ❌ couldn't be read - market lookups are paused until it can")
+      st.markdown("**Lookup count & memory:** " + (
+          "✅ saved (Supabase)" if MC_STORE_PERSISTENT else
+          "❌ not set (SUPABASE_URL / SUPABASE_SERVICE_KEY) - kept in memory only, "
+          "resets when the app restarts"))
       st.caption("Adjustable in settings via MARKETCHECK_BUDGET, "
                  "MARKETCHECK_PAGE_CAP, and MARKETCHECK_PAGE_SIZE.")
 
