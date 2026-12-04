@@ -505,6 +505,10 @@ def resolve_dealer_marketcheck(domain, items, api_key, session, cache_out=None, 
                     # No VINs on our side: match on the dealer's own VDP links.
                     rate = _mc_apply_by_url(out, [(u, v) for u, v, _ in items], urls_s)
                     if rate is not None:
+                        # Engine change: remember the pull for page-ID dealers too.
+                        if cache_out is not None:
+                            cache_out[domain] = {"active": set(vins_s), "absent": set(),
+                                                 "complete": True, "page_ids": _page_ids(urls_s)}
                         return out
                     if hasattr(session, "last_error"):
                         session.last_error = (
@@ -551,6 +555,10 @@ def resolve_dealer_marketcheck(domain, items, api_key, session, cache_out=None, 
             if rate is None and hasattr(session, "last_error"):
                 session.last_error = (f"{domain}: no VINs in the report URLs and the live "
                                       f"listing links didn't match either - left unresolved")
+            # Engine change: remember the pull for page-ID dealers too.
+            if rate is not None and cache_out is not None:
+                cache_out[domain] = {"active": set(vins), "absent": set(),
+                                     "complete": True, "page_ids": _page_ids(urls_s)}
             return out
         if cache_out is not None:
             cache_out[domain] = {"active": set(vins), "absent": set(),
@@ -584,4 +592,15 @@ def resolve_dealer_marketcheck(domain, items, api_key, session, cache_out=None, 
         _mc_resolve_year(domain, api_key, session, year, yr_items, out)
     _mc_band(domain, api_key, session, mid_items, out)
     _mc_band(domain, api_key, session, old_items, out)
+    return out
+
+
+def _page_ids(urls):
+    """Engine: {page id: VIN or None} for a pull's listings, keyed the way
+    _mc_apply_by_url matches them (url_key of the listing's link)."""
+    out = {}
+    for n, v in (urls or {}).items():
+        k = url_key(n)
+        if k:
+            out[k] = v if v else out.get(k)
     return out

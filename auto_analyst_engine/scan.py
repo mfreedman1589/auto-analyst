@@ -21,12 +21,13 @@ from urllib3.util.retry import Retry
 
 from .config import EngineConfig
 from .state import current_state, set_state, use_state, HARVESTED_VINS
-from .store import InMemoryStore, inventory_view, merge_inventory, utcnow
+from .store import (InMemoryStore, PAGE_ID_PREFIX, inventory_view, merge_inventory, utcnow,
+                    vehicle_key)
 from .vehicles import (extract_vin, extract_type, get_year, is_plausible_vin,
                        clean_name_universal, estimate_value, get_price_tier)
 from .dealers import (_dealer_domain, dealer_display_name, harvest_names_for_unnamed,
                       resolve_dealer_names)
-from .pages import categorize, is_ad_tracker_url, model_landing_mask, _vin_key
+from .pages import categorize, is_ad_tracker_url, model_landing_mask, _vin_key, url_key
 from .checker import scan_url
 from .marketcheck import (_MCGovernor, _MCStop, _mc_resolve_vins, redact_secrets,
                           resolve_dealer_marketcheck)
@@ -154,7 +155,7 @@ class ScanSummary:
     breaker_tripped: list = field(default_factory=list)
     stopped: bool = False               # should_stop() ended the scan early (df is None)
     blocked_domains: dict = field(default_factory=dict)    # domain -> unchecked vehicle pages (>= min_unresolved)
-    blocked_vehicles: dict = field(default_factory=dict)   # domain -> [VIN or "N/A", ...]
+    blocked_vehicles: dict = field(default_factory=dict)   # domain -> [VIN or "id:<page id>", ...]
     skipped_stragglers: int = 0         # unchecked pages on domains below min_unresolved
     marketcheck: MarketCheckSummary = field(default_factory=MarketCheckSummary)
     withheld_domains: list = field(default_factory=list)   # [{"domain", "sold_rate"}] sanity guard
@@ -568,7 +569,8 @@ def _marketcheck_phase(vdp_urls, vdp_results, config, store, session, marketchec
     mc_by_domain = defaultdict(list, {d: its for d, its in mc_by_domain.items()
                                       if len(its) >= MC_MIN_UNRESOLVED})
     summary.blocked_domains = {d: len(its) for d, its in mc_by_domain.items()}
-    summary.blocked_vehicles = {d: [v for _u, v in its] for d, its in mc_by_domain.items()}
+    summary.blocked_vehicles = {d: [vehicle_key(v, url_key(u)) for u, v in its]
+                                for d, its in mc_by_domain.items()}
     if not mc_by_domain:
         return
     # Engine: the caller may limit which blocked domains use MarketCheck.
@@ -623,21 +625,32 @@ def _marketcheck_phase(vdp_urls, vdp_results, config, store, session, marketchec
         active = set(entry.get("active") or set())
         absent = set(entry.get("absent") or set())
         complete = bool(entry.get("complete"))
+        page_vins = {}
+        # A pull matched by link (page-ID dealer): every listing's page ID, and its VIN.
+        for pid, pvin in (entry.get("page_ids") or {}).items():
+            key = vehicle_key(None, pid)
+            active.add(key)
+            if pvin:
+                page_vins[key] = pvin
         active |= state.partial_pulls.pop(dom, set())     # an interrupted pull's pages
-        vin_of = {u: str(v).upper().strip() for u, v in items}
+        key_of = {u: vehicle_key(v, url_key(u)) for u, v in items}
         for u, status in dom_out.items():                 # each vehicle's own answer
-            vv = vin_of.get(u, "")
-            if not is_plausible_vin(vv):
+            key = key_of.get(u)
+            if not key:
                 continue
             if status == "Available":
-                active.add(vv)
+                active.add(key)
+                if key.startswith(PAGE_ID_PREFIX):
+                    pvin = state.harvested_vins.get(_vin_key(u))
+                    if pvin:
+                        page_vins[key] = pvin
             elif str(status).startswith("SOLD"):
-                absent.add(vv)
-        active = {v for v in active if is_plausible_vin(v)}
+                absent.add(key)
+        active = {k for k in active if k.startswith(PAGE_ID_PREFIX) or is_plausible_vin(k)}
         if not active and not absent and not complete:
             return
         records[dom] = merge_inventory(records.get(dom), active=active, sold=absent - active,
-                                       complete=complete, now=clock())
+                                       complete=complete, now=clock(), page_vins=page_vins)
         try:
             store.put_inventory(dom, records[dom])
         except Exception as e:
@@ -683,9 +696,14 @@ def _marketcheck_phase(vdp_urls, vdp_results, config, store, session, marketchec
                     # Serve everything the memory knows at zero cost.
                     live_items = []
                     for url, v in items:
-                        vv = str(v).upper().strip()
+                        # Engine: the vehicle's cache key (its VIN, or its page ID
+                        # for a dealer whose links carry no VIN).
+                        vv = vehicle_key(v, url_key(url))
                         if vv in cached["active"]:
                             vdp_results[url] = "Available"
+                            _pvin = cached["vins"].get(vv)
+                            if _pvin and is_plausible_vin(_pvin):
+                                HARVESTED_VINS[_vin_key(url)] = _pvin   # as a live match would
                         elif cached["complete"] or vv in cached["absent"]:
                             vdp_results[url] = "SOLD (Not in Market Inventory)"
                         else:
@@ -767,7 +785,7 @@ def estimate_marketcheck(blocked, config, store, listing_counts=None, clock=None
     """
     Calls MarketCheck would take for each blocked store, by both routes.
 
-    blocked          {domain: viewed_vehicle_count} or {domain: [VIN or "N/A", ...]}
+    blocked          {domain: viewed_vehicle_count} or {domain: [VIN or "id:<page id>", ...]}
                      (ScanSummary.blocked_domains / .blocked_vehicles). With VINs,
                      vehicles already answered in the store's cache are not charged.
     listing_counts   optional {domain: listings the dealer has live}. Unknown for a
@@ -805,7 +823,7 @@ def estimate_marketcheck(blocked, config, store, listing_counts=None, clock=None
         if isinstance(viewed, (int, float)):
             n = int(viewed)
         else:
-            vins = [str(v).upper().strip() for v in viewed]
+            vins = [vehicle_key(v) or str(v).strip() for v in viewed]
             n = len(vins)
         view = None
         if cache_days > 0:

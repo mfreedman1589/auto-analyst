@@ -4,7 +4,8 @@ import datetime
 import pytest
 
 from conftest import FakeMarketCheck, FakeSession, FORD, eng, mc_config, rows_for, vdp, vin
-from auto_analyst_engine.store import inventory_view, merge_inventory, PostgrestStore, StoreError
+from auto_analyst_engine.store import (inventory_view, merge_inventory, vehicle_key, PostgrestStore,
+                                       StoreError)
 
 T0 = datetime.datetime(2026, 11, 10, 12, 0, tzinfo=datetime.timezone.utc)
 DAY = datetime.timedelta(days=1)
@@ -35,6 +36,15 @@ def test_newest_answer_wins_and_cache_days_zero_is_off():
     assert "A" * 17 in rec["active"] and "A" * 17 not in rec["sold"]
     assert inventory_view(rec, 0, T0 + DAY) is None
     assert inventory_view(None, 7, T0) is None
+
+
+def test_vehicle_keys():
+    assert vehicle_key("1hgtestvh00000001") == "1HGTESTVH00000001"
+    assert vehicle_key("N/A", "0b4e4a42ac184abdfb3c758d6119b630") == "id:0b4e4a42ac184abdfb3c758d6119b630"
+    assert vehicle_key("N/A") == ""
+    rec = merge_inventory(None, active=["id:AbC"], page_vins={"id:AbC": "1hgtestvh00000001"}, now=T0)
+    assert rec["active"] == {"id:AbC": rec["active"]["id:AbC"]}          # a page ID keeps its case
+    assert inventory_view(rec, 7, T0)["vins"] == {"id:AbC": "1HGTESTVH00000001"}
 
 
 def test_memory_ledger_counts_this_month_only():
@@ -132,6 +142,35 @@ def test_sold_is_served_after_cache_days_and_active_is_rechecked():
     assert {u: r.page_results[u] for u in urls} == want
 
 
+def page_id_url(i):
+    import hashlib
+    return (f"https://www.{FORD}/inventory/2024-Ford-Escape-Springfield-"
+            f"{hashlib.md5(str(i).encode()).hexdigest()}.htm")
+
+
+def test_page_id_dealer_is_remembered_too():
+    """A dealer whose links carry a page ID instead of a VIN is matched by link.
+    The second run must cost nothing and give the same statuses and VINs."""
+    urls = [page_id_url(i) for i in range(N)]
+    assert eng.extract_vin(urls[0]) == "N/A"
+    fake = FakeMarketCheck(urls, filler=20)
+    store = eng.InMemoryStore()
+    r1 = run(urls, fake, store)
+    calls = fake.calls
+    st1 = dict(zip(r1.df["Page Url"], r1.df["Sold_Status"]))
+    n_avail = sum(1 for v in st1.values() if v == "Available")
+    assert calls > 0 and 0 < n_avail < N and SOLD in st1.values()
+    vin1 = dict(zip(r1.df["Page Url"], r1.df["VIN"]))
+    assert sum(1 for v in vin1.values() if v != "N/A") == n_avail      # VINs came from the listings
+    rec = store.get_inventory(FORD)
+    assert rec["complete_at"] and len(rec["vins"]) >= n_avail
+    r2 = run(urls, fake, store)
+    assert fake.calls == calls and r2.summary.marketcheck.cache_hits == N
+    assert dict(zip(r2.df["Page Url"], r2.df["Sold_Status"])) == st1
+    assert dict(zip(r2.df["Page Url"], r2.df["VIN"])) == vin1
+    assert r1.summary.blocked_vehicles[FORD][0].startswith("id:")
+
+
 def test_never_spends_past_the_monthly_cap_but_still_serves_the_cache():
     urls, fake = blocked_site()
     store = eng.InMemoryStore()
@@ -200,8 +239,10 @@ def test_postgrest_writes_and_reads():
     s.record_calls(3, domain=FORD, app="a", job_id=7)
     assert http.sent[0]["json"] == {"app": "a", "domain": FORD, "calls": 3, "job_id": "7"}
     rec = s.get_inventory(FORD)
-    assert rec == {"active": {"A" * 17: "2026-11-10T12:00:00+00:00"}, "sold": {}, "complete_at": None}
+    assert rec == {"active": {"A" * 17: "2026-11-10T12:00:00+00:00"}, "sold": {}, "complete_at": None,
+                   "vins": {}}
     assert http.sent[1]["params"]["domain"] == f"eq.{FORD}"
+    assert http.sent[1]["params"]["select"] == "active,sold,complete_at,vins"
     s.put_inventory(FORD, rec)
     put = http.sent[2]
     assert put["method"] == "POST" and put["params"] == {"on_conflict": "domain"}

@@ -129,7 +129,7 @@ ScanResult.summary       # ScanSummary (.as_dict() for JSON)
 ScanSummary: total_pages, pages_from_cache, pages_fetched, pages_skipped,
     skipped_by_domain {domain: n}, breaker_tripped [domain], stopped,
     blocked_domains {domain: unchecked vehicle pages},
-    blocked_vehicles {domain: [VIN or "N/A", ...]}, skipped_stragglers,
+    blocked_vehicles {domain: [VIN or "id:<page id>", ...]}, skipped_stragglers,
     withheld_domains [{"domain", "sold_rate"}], scan_seconds, marketcheck_seconds,
     marketcheck: MarketCheckSummary
 
@@ -155,15 +155,15 @@ is interrupted.
 estimate_marketcheck(blocked, config, store, listing_counts=None, clock=None) -> dict
 ```
 
-`blocked` is `{domain: viewed_vehicle_count}` or `{domain: [VIN or "N/A", ...]}`
-(`summary.blocked_domains` / `summary.blocked_vehicles`; with VINs, vehicles
+`blocked` is `{domain: viewed_vehicle_count}` or `{domain: [vehicle key, ...]}`
+(`summary.blocked_domains` / `summary.blocked_vehicles`; with keys, vehicles
 already in the cache are not charged). `listing_counts` is `{domain: live
 listings}`; without it a store's pull cost is unknown.
 
 ```python
 {"stores": {domain: {
      "viewed": int, "cached": int, "to_look_up": int,
-     "no_vin": int | None,          # links with a page ID instead of a VIN (VIN lists only)
+     "no_vin": int | None,          # uncached links with a page ID instead of a VIN (key lists only)
      "vehicle_calls": int,          # route "vehicles": one per uncached vehicle with a VIN
      "listing_count": int | None,
      "pull_calls": int | None,      # route "pull": ceil(listing_count / page_size)
@@ -246,10 +246,16 @@ put_inventory(domain, record) -> None
 A record is plain JSON:
 
 ```python
-{"active": {"<VIN>": "<ISO-8601 UTC timestamp last seen listed>", ...},
- "sold":   {"<VIN>": "<ISO-8601 UTC timestamp confirmed absent>", ...},
- "complete_at": "<ISO-8601 UTC timestamp of the last complete store pull>" or None}
+{"active": {"<KEY>": "<ISO-8601 UTC timestamp last seen listed>", ...},
+ "sold":   {"<KEY>": "<ISO-8601 UTC timestamp confirmed absent>", ...},
+ "complete_at": "<ISO-8601 UTC timestamp of the last complete store pull>" or None,
+ "vins":   {"id:<page id>": "<VIN>", ...}}
 ```
+
+`KEY` identifies a vehicle: its VIN, or `id:<page id>` for a dealer whose
+vehicle links carry a page ID instead of a VIN (`store.vehicle_key`). Such
+dealers are matched against MarketCheck by link, and `vins` keeps the VIN each
+matched listing carried so a cached answer reports the same VIN a live one does.
 
 A store only keeps and returns records. The engine decides what they mean, in
 `store.merge_inventory` and `store.inventory_view`, so every implementation
@@ -259,8 +265,8 @@ behaves the same:
 - A vehicle last seen **active** is trusted for `cache_days`, then looked up again.
 - A **complete pull** marker is trusted for `cache_days`. While it is fresh,
   any vehicle of that dealer not in `active` is sold.
-- The newest answer wins: a VIN is in `active` or `sold`, never both. A complete
-  pull moves every previously-active VIN it no longer lists to `sold`.
+- The newest answer wins: a key is in `active` or `sold`, never both. A complete
+  pull moves every previously-active key it no longer lists to `sold`.
 - Both complete pulls and single-vehicle answers are remembered, and so are the
   listings seen by a pull that a budget stop interrupted.
 
@@ -291,12 +297,14 @@ alter table public.marketcheck_calls enable row level security;
 grant select, insert, update, delete on public.marketcheck_calls to service_role;
 
 -- Dealer-inventory cache: one row per dealer domain.
---   active / sold: {"<VIN>": "<ISO-8601 UTC timestamp>"}
+--   active / sold: {"<VIN or id:page-id>": "<ISO-8601 UTC timestamp>"}
+--   vins:          {"id:<page id>": "<VIN>"}
 create table if not exists public.marketcheck_inventory_cache (
     domain      text        primary key,
     active      jsonb       not null default '{}'::jsonb,
     sold        jsonb       not null default '{}'::jsonb,
     complete_at timestamptz,
+    vins        jsonb       not null default '{}'::jsonb,
     updated_at  timestamptz not null default now()
 );
 alter table public.marketcheck_inventory_cache enable row level security;

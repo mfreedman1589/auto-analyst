@@ -10,8 +10,11 @@ Interface (duck-typed; see MarketCheckStore):
 
 An inventory record is plain JSON, one per dealer domain:
 
-    {"active": {VIN: iso_timestamp}, "sold": {VIN: iso_timestamp},
-     "complete_at": iso_timestamp | None}
+    {"active": {KEY: iso_timestamp}, "sold": {KEY: iso_timestamp},
+     "complete_at": iso_timestamp | None, "vins": {"id:<page id>": VIN}}
+
+KEY identifies a vehicle: its VIN, or "id:<page id>" for a dealer whose
+vehicle links carry a page ID instead of a VIN (vehicle_key()).
 
 A store only keeps and returns records. What a record MEANS (expiry, merging)
 is decided here, by inventory_view() and merge_inventory(), so every store
@@ -73,31 +76,53 @@ def _age_days(ts, now):
 
 
 def empty_record():
-    return {"active": {}, "sold": {}, "complete_at": None}
+    return {"active": {}, "sold": {}, "complete_at": None, "vins": {}}
 
 
 def _clean(record):
     record = record or {}
     return {"active": dict(record.get("active") or {}),
             "sold": dict(record.get("sold") or {}),
-            "complete_at": record.get("complete_at") or None}
+            "complete_at": record.get("complete_at") or None,
+            "vins": dict(record.get("vins") or {})}
 
 
-def merge_inventory(record, active=(), sold=(), complete=False, now=None):
+PAGE_ID_PREFIX = "id:"
+
+
+def vehicle_key(vin, page_id=None):
+    """The cache key for a vehicle: its VIN (upper case) when it has one,
+    else "id:<page id>" (the page ID exactly as url_key() returns it)."""
+    v = str(vin or "").upper().strip()
+    if len(v) == 17 and v != "N/A":
+        return v
+    return f"{PAGE_ID_PREFIX}{page_id}" if page_id else ""
+
+
+def _key(k):
+    k = str(k).strip()
+    return k if k.startswith(PAGE_ID_PREFIX) else k.upper()
+
+
+def merge_inventory(record, active=(), sold=(), complete=False, now=None, page_vins=None):
     """
     Fold new knowledge into a record and return the new record.
 
-    active / sold: VINs just seen listed / confirmed absent.
-    complete=True: `active` is the dealer's WHOLE live inventory. Every VIN the
+    active / sold: vehicle keys just seen listed / confirmed absent.
+    complete=True: `active` is the dealer's WHOLE live inventory. Every key the
     record held as active that is not in it has left the lot, so it becomes
     sold; the complete-pull clock restarts.
-    The newest answer wins: a VIN is in exactly one of active / sold.
+    page_vins: {"id:<page id>": VIN} learned for page-ID vehicles.
+    The newest answer wins: a key is in exactly one of active / sold.
     """
     now = now or utcnow()
     stamp = _iso(now)
     rec = _clean(record)
-    active = {str(v).upper().strip() for v in active if v}
-    sold = {str(v).upper().strip() for v in sold if v} - active
+    active = {_key(v) for v in active if v}
+    sold = {_key(v) for v in sold if v} - active
+    for k, v in (page_vins or {}).items():
+        if k and v:
+            rec["vins"][_key(k)] = str(v).upper().strip()
     if complete:
         for v in list(rec["active"]):
             if v not in active:
@@ -116,8 +141,8 @@ def merge_inventory(record, active=(), sold=(), complete=False, now=None):
 def inventory_view(record, cache_days, now=None):
     """
     What a record is worth right now, in the shape the scan uses:
-    {"active": set, "absent": set, "complete": bool, "age": 0.0}, or None when
-    it holds nothing usable.
+    {"active": set, "absent": set, "complete": bool, "age": 0.0, "vins": dict},
+    or None when it holds nothing usable.
 
     Expiry: a vehicle confirmed SOLD/absent never expires. A vehicle last seen
     ACTIVE, and the complete-pull marker, are trusted for cache_days only.
@@ -137,7 +162,8 @@ def inventory_view(record, cache_days, now=None):
     complete = fresh(rec["complete_at"])
     if not active and not absent and not complete:
         return None
-    return {"active": active, "absent": absent, "complete": complete, "age": 0.0}
+    return {"active": active, "absent": absent, "complete": complete, "age": 0.0,
+            "vins": rec["vins"]}
 
 
 def _month_start(now=None):
@@ -238,7 +264,7 @@ class PostgrestStore:
 
     def get_inventory(self, domain):
         r = self._request("GET", self.CACHE, params={
-            "select": "active,sold,complete_at", "domain": f"eq.{domain}", "limit": "1"})
+            "select": "active,sold,complete_at,vins", "domain": f"eq.{domain}", "limit": "1"})
         try:
             rows = r.json()
         except Exception:
@@ -250,7 +276,7 @@ class PostgrestStore:
         self._request("POST", self.CACHE, params={"on_conflict": "domain"},
                       prefer="resolution=merge-duplicates,return=minimal",
                       json={"domain": domain, "active": rec["active"], "sold": rec["sold"],
-                            "complete_at": rec["complete_at"],
+                            "complete_at": rec["complete_at"], "vins": rec["vins"],
                             "updated_at": _iso(utcnow())})
 
 

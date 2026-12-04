@@ -45,12 +45,21 @@ def test_a_fresh_complete_pull_costs_nothing():
 
 
 def test_page_id_links_need_a_pull_and_over_cap_stores_do_not_get_one():
-    ids = ["N/A"] * 30 + [vin(1)]
+    ids = [f"id:{i:032x}" for i in range(30)] + [vin(1)]
     est = eng.estimate_marketcheck({FORD: ids, MOTORS: 20}, CFG, eng.InMemoryStore(),
                                    listing_counts={FORD: 400, MOTORS: 900})
     f, m = est["stores"][FORD], est["stores"][MOTORS]
     assert f["no_vin"] == 30 and f["vehicle_calls"] == 1 and f["route"] == "pull" and f["calls"] == 40
     assert m["pull_over_cap"] and m["pull_calls"] is None and m["route"] == "vehicles"
+
+
+def test_cached_page_ids_are_not_charged():
+    store = eng.InMemoryStore()
+    ids = [f"id:{i:032x}" for i in range(10)]
+    store.put_inventory(FORD, merge_inventory(None, active=ids[:4], sold=ids[4:6]))
+    est = eng.estimate_marketcheck({FORD: ids}, CFG, store, listing_counts={FORD: 55})
+    e = est["stores"][FORD]
+    assert (e["cached"], e["to_look_up"], e["no_vin"], e["route"], e["calls"]) == (6, 4, 4, "pull", 6)
 
 
 def test_totals_against_the_month_and_the_run_budget():
