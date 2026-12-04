@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "auto-analyst-engine"
+version = "0.1.0"
+description = "Scan engine of the Auto-Sales Analyst app: page checker, MarketCheck resolution, valuation and the facts JSON."
+requires-python = ">=3.9"
+dependencies = [
+    "requests",
+    "beautifulsoup4",
+    "pandas",
+    "pytz",
+]
+
+# Only the engine package is installed. app.py (the Streamlit app), proof/ and
+# tests/ are not part of the distribution.
+[tool.setuptools]
+packages = ["auto_analyst_engine"]
+
+[tool.setuptools.package-data]
+auto_analyst_engine = ["README.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
