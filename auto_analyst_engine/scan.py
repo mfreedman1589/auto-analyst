@@ -892,3 +892,61 @@ def estimate_marketcheck(blocked, config, store, listing_counts=None, clock=None
             "fits_this_month": None if unknown_cost else (True if left is None else total <= left),
             "run_budget": run_budget,
             "fits_run_budget": None if unknown_cost else total <= run_budget}
+
+
+# ----------------------------------------------------------------------
+# Engine: how big is each blocked store? (the pull route's cost)
+# ----------------------------------------------------------------------
+def probe_listing_counts(domains, config, store, session_factory=None, app=None, job_id=None):
+    """
+    One MarketCheck call per domain (one listing asked for) to learn how many
+    listings the store has live, which is what a full pull costs. Every call
+    goes through the governor (run budget, monthly cap) and is written to the
+    ledger. Returns
+      {"counts": {domain: listings}, "calls_used": int,
+       "status": "ran" | "no_key" | "ledger_unavailable",
+       "stop_reason": None | "budget" | "monthly" | "limit" | "errors",
+       "last_error": str | None}
+    A domain missing from "counts" was not answered.
+    """
+    out = {"counts": {}, "calls_used": 0, "status": "ran", "stop_reason": None, "last_error": None}
+    key = config.marketcheck_key
+    if not key:
+        out["status"] = "no_key"
+        return out
+    try:
+        month = int(store.calls_this_month() or 0)
+    except Exception as e:
+        out["status"] = "ledger_unavailable"
+        out["last_error"] = redact_secrets(str(e))
+        return out
+    session = (session_factory or default_session)()
+    gov = _MCGovernor(session, int(config.budget or 0), month_used=month,
+                      month_cap=int(config.monthly_cap or 0))
+    for dom in sorted({str(d).replace('www.', '').lower() for d in domains}):
+        before = gov.count
+        try:
+            r = gov.get(config.marketcheck_endpoint,
+                        params={"api_key": key, "source": dom, "rows": "1", "start": "0"},
+                        timeout=15)
+            if r is not None and r.status_code == 200:
+                data = r.json()
+                if "num_found" in data:
+                    out["counts"][dom] = int(data.get("num_found") or 0)
+        except _MCStop as stop:
+            out["stop_reason"] = stop.reason
+        except Exception as e:
+            out["last_error"] = redact_secrets(f"{type(e).__name__}: {str(e)[:140]}")
+        finally:
+            spent = gov.count - before
+            if spent > 0:
+                out["calls_used"] += spent
+                try:
+                    store.record_calls(spent, domain=dom, app=app, job_id=job_id)
+                except Exception as e:
+                    out["last_error"] = redact_secrets(f"record_calls: {e}")
+        if out["stop_reason"]:
+            break
+    if gov.last_error and not out["last_error"]:
+        out["last_error"] = redact_secrets(gov.last_error)
+    return out

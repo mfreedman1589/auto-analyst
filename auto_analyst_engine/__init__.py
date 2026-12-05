@@ -22,7 +22,7 @@ from .marketcheck import (resolve_dealer_marketcheck, redact_secrets, _MCGoverno
                           _mc_pull, _mc_resolve_vins, _mc_apply_by_url)
 from .facts import (FACTS_SCHEMA_VERSION, APP_BUILD, build_facts_json, facts_filename,
                     high_engagement_stats, _facts_block, _site_data_status)
-from .scan import (run_scan, estimate_marketcheck, prepare_page_visits, PreparedRows,
+from .scan import (run_scan, estimate_marketcheck, probe_listing_counts, prepare_page_visits, PreparedRows,
                    VisitsColumnNotFound, ScanResult, ScanSummary, MarketCheckSummary,
                    DomainGate, DictPageCache, default_session)
 

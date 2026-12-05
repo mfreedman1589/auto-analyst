@@ -1,5 +1,5 @@
 """estimate_marketcheck: both routes costed, the cheaper one chosen."""
-from conftest import FORD, MOTORS, eng, vin
+from conftest import FORD, MOTORS, FakeMarketCheck, eng, vin
 from auto_analyst_engine.store import merge_inventory
 
 CFG = eng.EngineConfig(marketcheck_key="k")          # page_size 10, cap 500, monthly 450, budget 75
@@ -98,3 +98,21 @@ def test_chosen_route_is_what_run_scan_executes():
                      marketcheck_domains=set(est["routes"]), marketcheck_routes=est["routes"])
     assert fake.calls == est["total_calls"] == 13 == r.summary.marketcheck.calls_used
     assert all("vin" in q or q.get("rows") == "1" for q in fake.log)
+
+
+def test_probe_listing_counts_spends_one_call_a_store_and_obeys_the_monthly_cap():
+    from conftest import FakeSession, vdp
+    urls = [vdp(FORD, i) for i in range(30)] + [vdp(MOTORS, i) for i in range(12)]
+    fake = FakeMarketCheck(urls)
+    store = eng.InMemoryStore()
+    got = eng.probe_listing_counts([FORD, MOTORS], CFG, store,
+                                   session_factory=lambda: FakeSession(marketcheck=fake), app="t")
+    assert got["status"] == "ran" and got["calls_used"] == 2 and fake.calls == 2
+    assert set(got["counts"]) == {FORD, MOTORS} and all(n > 0 for n in got["counts"].values())
+    assert store.calls_this_month() == 2
+    # at the cap: nothing is sent
+    store.record_calls(448)
+    again = eng.probe_listing_counts([FORD], CFG, store,
+                                     session_factory=lambda: FakeSession(marketcheck=fake))
+    assert again["stop_reason"] == "monthly" and again["calls_used"] == 0 and fake.calls == 2
+    assert eng.probe_listing_counts([FORD], eng.EngineConfig(), store)["status"] == "no_key"

@@ -185,6 +185,14 @@ The cheaper known route is chosen; a tie goes to the pull. A store whose links
 mostly carry page IDs can only be matched by a pull, so it gets the pull even
 when that costs more, and `calls` is `None` when its listing count is unknown.
 
+```python
+probe_listing_counts(domains, config, store, session_factory=None, app=None, job_id=None) -> dict
+```
+
+One call per domain to learn how many listings each store has live (the
+`listing_counts` above). The calls go through the governor and the ledger.
+Returns `{"counts": {domain: n}, "calls_used", "status", "stop_reason", "last_error"}`.
+
 ### Facts JSON
 
 ```python
