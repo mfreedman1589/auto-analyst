@@ -27,7 +27,8 @@ from .vehicles import (extract_vin, extract_type, get_year, is_plausible_vin,
                        clean_name_universal, estimate_value, get_price_tier)
 from .dealers import (_dealer_domain, dealer_display_name, harvest_names_for_unnamed,
                       resolve_dealer_names)
-from .pages import categorize, is_ad_tracker_url, model_landing_mask, _vin_key, url_key
+from .pages import (categorize, is_ad_tracker_url, model_landing_mask, split_joined_urls,
+                    _vin_key, url_key)
 from .checker import scan_url
 from .marketcheck import (_MCGovernor, _MCStop, _mc_resolve_vins, redact_secrets,
                           resolve_dealer_marketcheck)
@@ -52,6 +53,7 @@ class PreparedRows:
     domains: list
     visit_column: Optional[str]   # the header used for visits when it wasn't the standard one
     ad_rows_dropped: int
+    joined_rows_split: int = 0    # rows that held several addresses (engine change)
 
 
 def prepare_page_visits(df_raw):
@@ -102,6 +104,7 @@ def prepare_page_visits(df_raw):
 
     df_raw = df_raw.dropna(subset=['Page Url'])
     df_raw = df_raw[df_raw['Page Url'].astype(str).str.strip() != '']
+    df_raw, joined_split = split_joined_urls(df_raw)   # engine change: before categorizing
     _ads = df_raw['Page Url'].map(is_ad_tracker_url)
     ads_dropped = int(_ads.sum())
     if _ads.any():
@@ -118,7 +121,8 @@ def prepare_page_visits(df_raw):
 
     df_raw['Dealer'] = df_raw['Page Url'].apply(lambda x: dealer_display_name(x, is_multi_dealer))
     return PreparedRows(rows=df_raw, is_multi_dealer=is_multi_dealer, domains=list(unique_domains_list),
-                        visit_column=used_col, ad_rows_dropped=ads_dropped)
+                        visit_column=used_col, ad_rows_dropped=ads_dropped,
+                        joined_rows_split=joined_split)
 
 
 # ----------------------------------------------------------------------

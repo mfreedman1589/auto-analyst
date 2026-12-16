@@ -98,9 +98,75 @@ def traffic_category(frame):
     col = 'Traffic Category' if 'Traffic Category' in frame.columns else 'Category'
     return frame[col].rename('Category')
 
+# Engine change: some platforms end each vehicle page in a 12-character listing
+# ID instead of a VIN (/used/2023-make-model-trim-0a1b2c3d4e5f). The ID stays
+# with the car when it moves between /new, /used and /cpo, and sister stores
+# that share inventory list it under the same ID. Only this exact shape counts:
+# the prefix, a name starting with a model year, a hyphen, 12 hex characters.
+_LISTING_ID_RE = re.compile(r'^/(new|used|cpo)/(?:19|20)\d\d-[a-z0-9-]*?-([0-9a-f]{12})/?$', re.I)
+_VIN_SHAPE = r'^[A-HJ-NPR-Z0-9]{17}$'
+
+def listing_id(url):
+    """The platform's listing ID for a /new, /used or /cpo vehicle page, else None."""
+    try:
+        m = _LISTING_ID_RE.match(urlparse(str(url).strip()).path)
+        return m.group(2).lower() if m else None
+    except Exception:
+        return None
+
+def vehicle_keys(df):
+    """One key per row: its VIN, else - for a listing-ID page that showed no
+    VIN - the VIN any other copy of that listing showed, else "LID:<id>".
+    None for every other row, which is counted as before (its own vehicle)."""
+    vin = df['VIN'].astype(str).str.upper().str.strip() if 'VIN' in df.columns \
+        else pd.Series('', index=df.index)
+    has_vin = vin.str.match(_VIN_SHAPE)
+    lid = df['Page Url'].map(listing_id)
+    lid_vin = {}
+    for l, v in zip(lid[has_vin & lid.notna()], vin[has_vin & lid.notna()]):
+        lid_vin.setdefault(l, v)
+    keys = pd.Series(None, index=df.index, dtype=object)
+    keys[has_vin] = vin[has_vin]
+    no_vin = ~has_vin & lid.notna()
+    keys[no_vin] = lid[no_vin].map(lambda l: lid_vin.get(l) or f"LID:{l}")
+    return keys
+
+def split_joined_urls(df):
+    """Engine change: some exports join several addresses into one row with
+    encoded line breaks ("...-0a1b2c3d4e5f%0Ahttps:/www.site.com/used/...").
+    Checked as one address it is not found and reads as a sale. Each address
+    becomes its own row with the row's visitor count (the export counts a
+    visitor on every page they viewed); an address that already has a row is
+    merged into it. Returns (frame, joined rows found)."""
+    if df is None or df.empty or 'Page Url' not in df.columns:
+        return df, 0
+    urls = df['Page Url'].astype(str)
+    joined = urls.str.contains(r'%0a|%0d|[\r\n]', case=False, regex=True)
+    if not joined.any():
+        return df, 0
+    def _parts(u):
+        out = []
+        for piece in re.split(r'(?:%0d)?%0a|%0d|[\r\n]+', str(u), flags=re.I):
+            piece = re.sub(r'^(https?:)/(?!/)', r'\1//', piece.strip(), flags=re.I)
+            if piece.lower().startswith('http'):
+                out.append(piece)
+        return out
+    columns = list(df.columns)
+    df = df.copy()
+    df['Page Url'] = [(_parts(u) or [u]) if j else [u] for u, j in zip(urls, joined)]
+    df = df.explode('Page Url', ignore_index=True)
+    if 'Attributed Unique Visitors' in df.columns:
+        agg = {c: 'first' for c in df.columns if c != 'Page Url'}
+        agg['Attributed Unique Visitors'] = 'sum'
+        df = df.groupby('Page Url', sort=False, as_index=False).agg(agg)[columns]
+    else:
+        df = df.drop_duplicates('Page Url')
+    return df, int(joined.sum())
+
 def dedupe_vehicles_by_vin(df):
     """
-    One vehicle, one row - so no car is counted twice.
+    One vehicle, one row - so no car is counted twice. A vehicle is its VIN,
+    or its listing ID when the page showed none (vehicle_keys).
 
     1. Same site: a dealer site gives one car several URLs (the VDP, its /cta
        "check availability" page, re-titled listings, tracking variants). Rows
@@ -121,13 +187,12 @@ def dedupe_vehicles_by_vin(df):
     need = {'VIN', 'Category', 'Page Url', 'Attributed Unique Visitors'}
     if df is None or df.empty or not need <= set(df.columns):
         return df
-    vin = df['VIN'].astype(str).str.upper().str.strip()
-    is_vdp = df['Category'].astype(str).str.contains('VDP', na=False) & \
-        vin.str.match(r'^[A-HJ-NPR-Z0-9]{17}$')
+    keys = vehicle_keys(df)
+    is_vdp = df['Category'].astype(str).str.contains('VDP', na=False) & keys.notna()
     if is_vdp.sum() < 2:
         return df
     sub = df.loc[is_vdp, ['Page Url', 'Attributed Unique Visitors']].copy()
-    sub['_vin'] = vin[is_vdp]
+    sub['_vin'] = keys[is_vdp]
     sub['_dom'] = sub['Page Url'].map(_dealer_domain)
     sub['_v'] = pd.to_numeric(sub['Attributed Unique Visitors'], errors='coerce').fillna(0)
     sub['_cta'] = sub['Page Url'].astype(str).str.lower().str.contains(_CTA_URL_RE, regex=True)
