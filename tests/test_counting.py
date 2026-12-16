@@ -72,3 +72,19 @@ def test_vehicle_pages_reads_every_copy_of_a_deduplicated_frame():
     out = eng.count_vehicles(pages, {ONE: "one", TWO: "two"})
     assert (out["group"]["viewed"], out["group"]["sold"]) == (2, 1)
     assert out["stores"]["one"]["sold"] == 1 and out["stores"]["two"]["sold"] == 1
+
+
+def test_unconfirmed_404_flag_is_for_listing_id_sites_only():
+    def row(dom, dealer, path, status, v=None):
+        return [f"https://www.{dom}{path}", dealer, status, v]
+    rows = (
+        [row(ONE, "One", f"/used/2023-make-model-{i:012x}", "SOLD (404 Error)") for i in range(3)]
+        + [row(ONE, "One", "/used/2023-make-model-aaaaaaaaaaaa", "SOLD (Out of Stock Overlay)", VIN_A)]
+        # a site with no listing IDs is never flagged, however many pages were not found
+        + [row(TWO, "Two", f"/inventory/used-2022-make-model/{i}/", "SOLD (404 Error)") for i in range(4)]
+        # half is not "most"
+        + [row(GROUP, "Three", "/used/2023-make-model-bbbbbbbbbbbb", "SOLD (404 Error)"),
+           row(GROUP, "Three", "/used/2023-make-model-cccccccccccc", "SOLD (404 Error)", VIN_B)])
+    sold = pd.DataFrame(rows, columns=["Page Url", "Dealer", "Sold_Status", "VIN"])
+    assert eng.unconfirmed_404_sites(sold) == [{"dealer": "One", "not_found_no_vin": 3, "sold": 4}]
+    assert eng.unconfirmed_404_sites(sold.iloc[0:0]) == []

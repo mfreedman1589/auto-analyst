@@ -32,6 +32,10 @@ class EngineConfig:
     per_domain_min_gap_seconds: float = 0.15         # between request starts on one domain
     blocked_domain_breaker: Optional[int] = 8        # consecutive firewall blocks; None = off
 
+    # --- /used <-> /cpo recheck of a listing-ID page that is not found ---
+    recheck_limit: int = 300                         # extra page checks per report; 0 = off
+    recheck_timeout: float = 4                       # seconds; one try, no retries
+
     def vehicle_endpoint(self):
         return self.vehicle_lookup_endpoint or self.marketcheck_endpoint
 

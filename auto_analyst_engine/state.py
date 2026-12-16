@@ -12,6 +12,7 @@ it to its worker threads.
 Code that never calls new_state() shares one process-wide default state.
 """
 import contextvars
+import threading
 from collections.abc import MutableMapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -27,6 +28,15 @@ class ScanState:
     dealer_group_flags: dict = field(default_factory=dict)      # domain -> is-group-site override
     config: EngineConfig = field(default_factory=EngineConfig)
     partial_pulls: dict = field(default_factory=dict)           # domain -> VINs seen in an interrupted pull
+    # /used <-> /cpo rechecks this report: used, flipped (found listed), refused
+    # (could not be read), over_limit (not rechecked: the limit was reached).
+    recheck: dict = field(default_factory=lambda: new_recheck_counts())
+    recheck_session: object = None                              # one try, no retry adapter
+    recheck_lock: object = field(default_factory=threading.Lock)
+
+
+def new_recheck_counts():
+    return {'used': 0, 'flipped': 0, 'refused': 0, 'over_limit': 0}
 
 
 _DEFAULT_STATE = ScanState()

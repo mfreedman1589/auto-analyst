@@ -17,8 +17,9 @@ from .dealers import (smart_dealer_name, is_group_site_url, dealer_display_name,
 from .pages import (categorize, is_ad_tracker_url, is_model_landing_page, model_landing_mask,
                     is_research_page, normalize_report_frame, traffic_category,
                     dedupe_vehicles_by_vin, url_key, normalize_vdp_url, clean_scan_url,
-                    listing_id, vehicle_keys, split_joined_urls)
-from .counting import count_vehicles, vehicle_pages, page_state, LISTING_KEY_PREFIX
+                    listing_id, listing_prefix_swaps, vehicle_keys, split_joined_urls)
+from .counting import (count_vehicles, vehicle_pages, page_state, unconfirmed_404_sites,
+                       LISTING_KEY_PREFIX)
 from .checker import scan_url, check_universal_status, harvest_vin_from_html
 from .marketcheck import (resolve_dealer_marketcheck, redact_secrets, _MCGovernor, _MCStop,
                           _mc_pull, _mc_resolve_vins, _mc_apply_by_url)

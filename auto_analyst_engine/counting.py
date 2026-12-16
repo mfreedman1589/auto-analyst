@@ -15,7 +15,8 @@ Engine addition (not moved from app.py). One set of rules for every app:
 import pandas as pd
 
 from .dealers import _dealer_domain
-from .pages import is_research_page, model_landing_mask, vehicle_keys
+from .pages import (is_research_page, listing_id, model_landing_mask, vehicle_keys,
+                    _VIN_SHAPE)
 from .vehicles import extract_type
 
 LISTING_KEY_PREFIX = "LID:"
@@ -132,3 +133,27 @@ def count_vehicles(pages, store_sites, group_sites=(), failed_min_pages=None, sk
             "store_sum": store_sum,
             "stores_exceed_group": (store_sum["viewed"] > group["viewed"]
                                     or store_sum["sold"] > group["sold"])}
+
+
+def unconfirmed_404_sites(sold_rows):
+    """Stores where more than half of the sold vehicles are listing-ID pages
+    that were not found and never showed a VIN: the sale rests on "page not
+    found" alone, so it is worth a spot check. Only listing-ID pages count;
+    other sites are left to the scan's own sanity guard. A flag for the app to
+    show as it chooses; it changes no figure.
+
+    Returns [{"dealer", "not_found_no_vin", "sold"}], in dealer order."""
+    out = []
+    if sold_rows is None or len(sold_rows) == 0 or 'Sold_Status' not in sold_rows.columns:
+        return out
+    vin = sold_rows['VIN'].astype(str).str.upper().str.strip() if 'VIN' in sold_rows.columns \
+        else pd.Series('', index=sold_rows.index)
+    bare = (sold_rows['Sold_Status'].astype(str).str.startswith('SOLD (404')
+            & ~vin.str.match(_VIN_SHAPE) & sold_rows['Page Url'].map(listing_id).notna())
+    by = sold_rows['Dealer'] if 'Dealer' in sold_rows.columns \
+        else sold_rows['Page Url'].map(_dealer_domain)
+    for dealer, grp in sold_rows.groupby(by, sort=True):
+        n, k = len(grp), int(bare[grp.index].sum())
+        if n and k / n > 0.5:
+            out.append({"dealer": str(dealer), "not_found_no_vin": k, "sold": n})
+    return out

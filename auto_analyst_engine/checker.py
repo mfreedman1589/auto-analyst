@@ -8,10 +8,10 @@ from urllib.parse import urlparse
 import requests
 from bs4 import BeautifulSoup
 
-from .state import HARVESTED_VINS, HARVESTED_DEALER_NAMES
+from .state import HARVESTED_VINS, HARVESTED_DEALER_NAMES, current_state
 from .vehicles import extract_vin, get_year, is_plausible_vin
 from .dealers import _dealer_domain, _looks_like_listing, harvest_dealer_name_from_html
-from .pages import _vin_key, url_key, clean_scan_url
+from .pages import _vin_key, url_key, clean_scan_url, listing_prefix_swaps
 
 def scan_url(url, session, ignored_domains=None, ignore_lock=None, vin_status=None):
     """
@@ -90,7 +90,48 @@ def _visible_text_lower(html_lower):
     t = re.sub(r'<[^>]+>', ' ', t)
     return re.sub(r'\s+', ' ', t)
 
-def check_universal_status(url, session):
+def _take_recheck():
+    """One recheck from this report's allowance, or None when it is off or
+    used up (counted as over_limit). Returns (session, timeout)."""
+    state = current_state()
+    limit = int(getattr(state.config, 'recheck_limit', 0) or 0)
+    if limit <= 0:
+        return None
+    with state.recheck_lock:
+        if state.recheck['used'] >= limit:
+            state.recheck['over_limit'] += 1
+            return None
+        state.recheck['used'] += 1
+        if state.recheck_session is None:
+            state.recheck_session = requests.Session()   # no retry adapter: one try
+        return state.recheck_session, state.config.recheck_timeout
+
+def _recheck_other_prefix(url):
+    """Engine change: a listing-ID page that is not found is looked for once
+    under the other pre-owned prefix on the same site. True when the car is
+    still listed there."""
+    state = current_state()
+    for alt in listing_prefix_swaps(url):
+        got = _take_recheck()
+        if got is None:
+            return False
+        try:
+            result = check_universal_status(alt, got[0], _swap=False, _timeout=got[1])
+        except Exception:
+            result = "ERROR (Recheck Failed)"
+        with state.recheck_lock:
+            if str(result).startswith('Available'):
+                state.recheck['flipped'] += 1
+            elif str(result).startswith('ERROR'):
+                state.recheck['refused'] += 1
+        if str(result).startswith('Available'):
+            ak, uk = _vin_key(alt), _vin_key(url)
+            if ak in HARVESTED_VINS and uk:
+                HARVESTED_VINS[uk] = HARVESTED_VINS[ak]
+            return True
+    return False
+
+def check_universal_status(url, session, _swap=True, _timeout=5):
     url = clean_scan_url(url) # STRIP INVISIBLE SPACES + REPAIR MANGLED EXPORT LINKS
     year = get_year(url)
     vin = extract_vin(url)
@@ -116,12 +157,14 @@ def check_universal_status(url, session):
             'Sec-Fetch-User': '?1'
         }
 
-        response = session.get(url, headers=headers, timeout=5, allow_redirects=True)
+        response = session.get(url, headers=headers, timeout=_timeout, allow_redirects=True)
 
         if response.status_code in [403, 406, 429]:
             return f"ERROR (Website Firewall Blocked Scan: {response.status_code})"
             
         if response.status_code in [404, 410]:
+            if _swap and _recheck_other_prefix(url):
+                return "Available"
             return "SOLD (404 Error)"
             
         orig_base = url.lower().split('?')[0].rstrip('/').replace('https://', '').replace('http://', '').replace('www.', '')

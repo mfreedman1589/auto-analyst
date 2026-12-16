@@ -206,6 +206,32 @@ function returns `None` (no analysis period, no facts file). Schema version 2,
 unchanged: `schema_version`, `meta`, `sites`, `totals`, and `by_site` for a
 group.
 
+### Vehicle keys, counts and the recheck
+
+- **Joined rows.** `prepare_page_visits` splits a row that joins several
+  addresses with encoded line breaks (`%0A`) into one row per address before
+  categorizing; `PreparedRows.joined_rows_split` says how many rows it split.
+- **Vehicle key.** `vehicle_keys(frame)`: a VIN, else the listing ID of a
+  `/new/`, `/used/` or `/cpo/` page whose name starts with a model year and
+  ends in a hyphen plus exactly 12 hex characters (`listing_id(url)`). A VIN
+  always wins; any other link has no key and is its own vehicle.
+  `dedupe_vehicles_by_vin` counts by this key.
+- **Group and store counts.** `count_vehicles(vehicle_pages(frame), {domain:
+  store key}, group_sites=())`: a store counts every vehicle viewed on its own
+  site, the group counts each vehicle once, and `stores_exceed_group` is true
+  when store rows add up to more than the group. `failed_min_pages` and
+  `skip_model` are the caller's options.
+- **Recheck.** A listing-ID page that is not found is looked for once under the
+  other pre-owned prefix (`/used` <-> `/cpo`) on the same site before it reads
+  as sold: at most `EngineConfig.recheck_limit` (300; 0 = off) per report, one
+  try, `recheck_timeout` (4s), no retries. Past the limit the page stays sold.
+  `ScanSummary.recheck` = `{used, flipped, refused, over_limit, limit}`;
+  `over_limit` is how many were not rechecked. Pass one `recheck={}` dict to
+  every `run_scan` of a report so the limit is per report.
+- **Spot-check flag.** `unconfirmed_404_sites(sold_rows)` names stores where
+  most sold vehicles are listing-ID pages that were not found and showed no
+  VIN. It changes no figure; each app decides how to show it.
+
 ### Other functions
 
 `categorize`, `extract_vin`, `is_plausible_vin`, `url_key`, `get_year`,

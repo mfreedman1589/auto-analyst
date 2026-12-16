@@ -114,6 +114,23 @@ def listing_id(url):
     except Exception:
         return None
 
+def listing_prefix_swaps(url):
+    """The same listing under the other pre-owned prefix (/used <-> /cpo): a
+    car that gets certified (or loses certification) moves, and the old
+    address is not found while the car is still for sale."""
+    try:
+        p = urlparse(str(url).strip())
+        m = _LISTING_ID_RE.match(p.path)
+        if not m:
+            return []
+        pre = m.group(1).lower()
+        alt = {'used': 'cpo', 'cpo': 'used'}.get(pre)
+        if not alt:
+            return []
+        return [p._replace(path='/' + alt + p.path[len(pre) + 1:], query='', fragment='').geturl()]
+    except Exception:
+        return []
+
 def vehicle_keys(df):
     """One key per row: its VIN, else - for a listing-ID page that showed no
     VIN - the VIN any other copy of that listing showed, else "LID:<id>".

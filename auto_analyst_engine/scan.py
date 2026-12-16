@@ -20,7 +20,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from .config import EngineConfig
-from .state import current_state, set_state, use_state, HARVESTED_VINS
+from .state import current_state, set_state, use_state, new_recheck_counts, HARVESTED_VINS
 from .store import (InMemoryStore, PAGE_ID_PREFIX, inventory_view, merge_inventory, utcnow,
                     vehicle_key)
 from .vehicles import (extract_vin, extract_type, get_year, is_plausible_vin,
@@ -165,6 +165,8 @@ class ScanSummary:
     withheld_domains: list = field(default_factory=list)   # [{"domain", "sold_rate"}] sanity guard
     scan_seconds: float = 0.0
     marketcheck_seconds: float = 0.0
+    # /used <-> /cpo rechecks: used, flipped, refused, over_limit (not rechecked), limit
+    recheck: dict = field(default_factory=dict)
 
     def as_dict(self):
         return asdict(self)
@@ -296,7 +298,7 @@ def _domain_of(url):
 def run_scan(rows, config=None, store=None, session_factory=None, vin_status=None,
              progress=None, should_stop=None, page_cache=None, marketcheck_domains=None,
              marketcheck_routes=None, page_checker=None, state=None, app=None, job_id=None,
-             clock=None):
+             clock=None, recheck=None, recheck_session_factory=None):
     """
     Check every vehicle page in `rows`, resolve blocked dealers through
     MarketCheck, and build the analysed frame.
@@ -331,12 +333,21 @@ def run_scan(rows, config=None, store=None, session_factory=None, vin_status=Non
     state                ScanState to use (default: the current one).
     app, job_id          written to the ledger with each spend.
     clock                () -> aware datetime, for cache expiry (tests).
+    recheck              dict of this report's /used <-> /cpo recheck counts. Pass the
+                         same dict to every run_scan of one report (like page_cache)
+                         so the limit is per report; default: a fresh one.
+    recheck_session_factory  () -> session for rechecks (tests); default a plain
+                         requests.Session, one try and no retries.
 
     Returns ScanResult(df, page_results, summary).
     """
     config = config or EngineConfig()
     state = state or current_state()
     state.config = config
+    state.recheck = recheck if recheck is not None else new_recheck_counts()
+    for _k, _v in new_recheck_counts().items():
+        state.recheck.setdefault(_k, _v)
+    state.recheck_session = recheck_session_factory() if recheck_session_factory else None
     with use_state(state):
         return _run_scan(rows, config, store, session_factory, vin_status, progress,
                          should_stop, page_cache, marketcheck_domains, marketcheck_routes,
@@ -474,6 +485,7 @@ def _run_scan(rows, config, store, session_factory, vin_status, progress, should
                     pass
         executor.shutdown(wait=False, cancel_futures=True)
     summary.scan_seconds = round(time.monotonic() - t0, 2)
+    summary.recheck = dict(state.recheck, limit=int(config.recheck_limit or 0))
     summary.pages_fetched = len(fetched)
     summary.skipped_by_domain = gate.skipped()
     summary.pages_skipped = sum(summary.skipped_by_domain.values())
