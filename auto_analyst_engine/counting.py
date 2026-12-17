@@ -28,12 +28,13 @@ def page_state(status):
     return "S" if text.startswith("SOLD") else "A" if text.startswith("Available") else "E"
 
 
-def vehicle_pages(frame, model_of=None):
+def vehicle_pages(frame, model_of=None, with_label=False):
     """A scan frame's vehicle pages as compact rows,
     [domain, key, state, type, model, visits]: key "" when the page has none,
     type "N" new or "U" used. Reads what each page IS ('Traffic Category'
     when the frame has been de-duplicated), so no copy is lost; research and
-    model-landing pages are not vehicles. `model_of(url)` names the model."""
+    model-landing pages are not vehicles. `model_of(url)` names the model;
+    `with_label` appends the frame's row label as a seventh item."""
     if frame is None or len(frame) == 0:
         return []
     col = 'Traffic Category' if 'Traffic Category' in frame.columns else 'Category'
@@ -47,10 +48,10 @@ def vehicle_pages(frame, model_of=None):
     statuses = rows['Sold_Status'] if 'Sold_Status' in rows.columns else [None] * len(rows)
     visits = pd.to_numeric(rows['Attributed Unique Visitors'], errors='coerce').fillna(0)
     out = []
-    for url, key, status, n in zip(rows['Page Url'], keys, statuses, visits):
+    for label, url, key, status, n in zip(rows.index, rows['Page Url'], keys, statuses, visits):
         out.append([_dealer_domain(url), key if isinstance(key, str) else "", page_state(status),
                     "N" if extract_type(url) == "New" else "U",
-                    model_of(url) if model_of else "", int(n)])
+                    model_of(url) if model_of else "", int(n)] + ([label] if with_label else []))
     return out
 
 
@@ -76,6 +77,30 @@ def _figures(vehicles, skip_model=None):
     return out
 
 
+def _status_sets(pages):
+    """(keys some site still lists, keys some site could read)."""
+    return ({p[1] for p in pages if p[1] and p[2] == "A"},
+            {p[1] for p in pages if p[1] and p[2] != "E"})
+
+
+def _pick(rows, listed, read):
+    """One entry per vehicle among `rows`, most-visited page first:
+    (type, model, sold, has_vin, read, page row). The one place that decides
+    which page stands for a vehicle and whether it is sold."""
+    seen, out = set(), []
+    for row in sorted(rows, key=lambda r: -r[5]):
+        _dom, key, state, kind, model = row[:5]
+        if key:
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((kind, model, key in read and key not in listed,
+                        not key.startswith(LISTING_KEY_PREFIX), key in read, row))
+        else:
+            out.append((kind, model, state == "S", False, state != "E", row))
+    return out
+
+
 def count_vehicles(pages, store_sites, group_sites=(), failed_min_pages=None, skip_model=None):
     """Group and store figures from `vehicle_pages` rows.
 
@@ -97,21 +122,10 @@ def count_vehicles(pages, store_sites, group_sites=(), failed_min_pages=None, sk
         d for d, rows in by_domain.items()
         if len(rows) >= failed_min_pages and all(r[2] == "S" for r in rows))
     trusted = [p for p in pages if p[0] not in failed]
-    listed = {p[1] for p in trusted if p[1] and p[2] == "A"}
-    read = {p[1] for p in trusted if p[1] and p[2] != "E"}
+    listed, read = _status_sets(trusted)
 
     def vehicles(rows):
-        seen, out = set(), []
-        for _dom, key, state, kind, model, _n in sorted(rows, key=lambda r: -r[5]):
-            if key:
-                if key in seen:
-                    continue
-                seen.add(key)
-                out.append((kind, model, key in read and key not in listed,
-                            not key.startswith(LISTING_KEY_PREFIX), key in read))
-            else:
-                out.append((kind, model, state == "S", False, state != "E"))
-        return out
+        return [v[:5] for v in _pick(rows, listed, read)]
 
     stores = {}
     for domain, key in (store_sites or {}).items():
@@ -133,6 +147,36 @@ def count_vehicles(pages, store_sites, group_sites=(), failed_min_pages=None, sk
             "store_sum": store_sum,
             "stores_exceed_group": (store_sum["viewed"] > group["viewed"]
                                     or store_sum["sold"] > group["sold"])}
+
+
+def store_frame(frame, store_col='Dealer'):
+    """The scan's vehicles as each store sees them, for store tables that
+    need more than counts (values, lists): one row per store and vehicle, the
+    store's most-visited page of it, with 'Category' what the page is and
+    'Is Sold' by the group rule (sold only when no site still lists it). The
+    same choice `count_vehicles` makes, so the two always agree. A store is
+    the frame's `store_col` value (the page's site when there is none)."""
+    if frame is None or len(frame) == 0:
+        return frame
+    pages = vehicle_pages(frame, with_label=True)
+    if store_col in frame.columns:
+        store_of = frame[store_col].to_dict()
+        for p in pages:
+            p[0] = store_of.get(p[6], p[0])
+    listed, read = _status_sets(pages)
+    by_store = {}
+    for p in pages:
+        by_store.setdefault(p[0], []).append(p)
+    labels, sold = [], []
+    for store in sorted(by_store, key=str):
+        for v in _pick(by_store[store], listed, read):
+            labels.append(v[5][6])
+            sold.append(bool(v[2]))
+    out = frame.loc[labels].copy()
+    if 'Traffic Category' in out.columns:
+        out['Category'] = out['Traffic Category']
+    out['Is Sold'] = sold
+    return out
 
 
 def unconfirmed_404_sites(sold_rows):

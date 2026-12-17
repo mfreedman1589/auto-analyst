@@ -74,6 +74,38 @@ def test_vehicle_pages_reads_every_copy_of_a_deduplicated_frame():
     assert out["stores"]["one"]["sold"] == 1 and out["stores"]["two"]["sold"] == 1
 
 
+def test_store_frame_agrees_with_count_vehicles():
+    df = pd.DataFrame({
+        "Page Url": [f"https://www.{ONE}/used/2023-make-model-0a1b2c3d4e5f",
+                     f"https://www.{TWO}/cpo/2023-make-model-0a1b2c3d4e5f",
+                     f"https://www.{TWO}/new/2025-make-model-cccccccccccc",
+                     f"https://www.{ONE}/new/2025-make-model-cccccccccccc",
+                     f"https://www.{ONE}/new/2025-make-other-dddddddddddd",
+                     f"https://www.{ONE}/"],
+        "Attributed Unique Visitors": [5, 3, 2, 7, 1, 40],
+        "Category": ["Used VDP", "Used VDP", "New VDP", "New VDP", "New VDP", "Homepage"],
+        "Dealer": ["One", "Two", "Two", "One", "One", "One"],
+        "Sold_Status": ["SOLD (404 Error)", "SOLD (404 Error)", "SOLD (404 Error)",
+                        "Available", "SOLD (404 Error)", None],
+        "VIN": [None, None, VIN_B, VIN_B, None, None],
+        "Est. Value": [10, 10, 30, 30, 20, 0]})
+    df["Is Sold"] = df["Sold_Status"].astype(str).str.startswith("SOLD")
+    deduped = eng.dedupe_vehicles_by_vin(df)
+    stores = eng.store_frame(deduped)
+    counts = eng.count_vehicles(eng.vehicle_pages(deduped), {ONE: "One", TWO: "Two"})
+    for name in ("One", "Two"):
+        own = stores[stores["Dealer"] == name]
+        assert len(own) == counts["stores"][name]["viewed"]
+        assert int(own["Is Sold"].sum()) == counts["stores"][name]["sold"]
+        assert own["Category"].str.contains("VDP").all()
+    # the shared car is listed at One, so Two's own "not found" copy is not a sale
+    two = stores[stores["Dealer"] == "Two"]
+    assert not two[two["VIN"] == VIN_B]["Is Sold"].any()
+    assert len(stores) == 5 and counts["stores_exceed_group"]
+    # a store's value is its own rows' value
+    assert stores[stores["Dealer"] == "One"]["Est. Value"].sum() == 60
+
+
 def test_unconfirmed_404_flag_is_for_listing_id_sites_only():
     def row(dom, dealer, path, status, v=None):
         return [f"https://www.{dom}{path}", dealer, status, v]

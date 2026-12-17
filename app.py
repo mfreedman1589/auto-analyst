@@ -37,6 +37,7 @@ from auto_analyst_engine.vehicles import (
     MULTIWORD_MAKES, display_model_name, is_plausible_vin, extract_vin,)
 from auto_analyst_engine.dealers import (
     _dealer_domain, is_group_site_url,)
+from auto_analyst_engine.counting import store_frame, unconfirmed_404_sites
 from auto_analyst_engine.pages import (
     normalize_report_frame, traffic_category, url_key,)
 from auto_analyst_engine.checker import (
@@ -504,6 +505,21 @@ def report_month_options(n_months=18):
 
 def format_report_month(v):
     return "— Not specified —" if v is None else datetime.date(v[0], v[1], 1).strftime("%B %Y")
+
+STORE_OVERLAP_NOTE = ("A car viewed on more than one store's site counts at each of those stores, "
+                      "so store rows can add up to more than the group total.")
+
+
+def store_rows(group_rows, store_df, dealer, sold=True):
+    """A store's own sold vehicles for its deep dive: every car viewed on its
+    own site that sold (store_df is the engine's store_frame). Without a
+    store frame, the store's rows of the group list."""
+    if store_df is not None and not store_df.empty and sold:
+        return store_df[(store_df['Dealer'] == dealer) & store_df['Is Sold']]
+    if group_rows is None or group_rows.empty:
+        return pd.DataFrame()
+    return group_rows[group_rows['Dealer'] == dealer]
+
 
 def build_report_context(min_visitors=1, report_month=None, unique_visitors=0,
                          total_visits=0, scan_dt=None):
@@ -1029,7 +1045,8 @@ def client_glossary(he=None, lookback=False):
 
 def build_pptx_report(df, sold_df, metrics, chart_images, report_title,
                       missed_df=None, dealer_group=None,
-                      include_dealer_details=False, include_missed=True):
+                      include_dealer_details=False, include_missed=True,
+                      store_df=None, store_note=None):
     """
     Build the full Premion-styled PowerPoint deck: Executive Summary, charts,
     Top Sold, Missed Opportunities (Watch List), Auto Group scoreboard +
@@ -1377,12 +1394,15 @@ def build_pptx_report(df, sold_df, metrics, chart_images, report_title,
                      + [0.9, 1.5, 1.5])
             add_table(sg, Inches(0.5), Inches(1.5), Inches(12.3), rows,
                       fracs, font_size=10)
+            if store_note:
+                add_text(sg, Inches(0.5), Inches(6.55), Inches(12.3), Inches(0.35),
+                         store_note, 10, GREY, italic=True)
 
     # --- Dealer Deep Dives (one slide per dealer) ---
     if include_dealer_details and has_group:
         for _, grow in dealer_group.iterrows():
             dealer = grow['Dealer']
-            d_sold = sold_df[sold_df['Dealer'] == dealer] if sold_df is not None and not sold_df.empty else pd.DataFrame()
+            d_sold = store_rows(sold_df, store_df, dealer)
             d_missed = missed_df[missed_df['Dealer'] == dealer] if not missed_df.empty else pd.DataFrame()
             if d_sold.empty and d_missed.empty:
                 continue
@@ -1467,7 +1487,8 @@ def build_pptx_report(df, sold_df, metrics, chart_images, report_title,
     return out.read()
 
 # --- PDF GENERATOR FUNCTION ---
-def create_pdf_report(df, sold_df, metrics, missed_df, include_missed, dealer_group=None, include_dealer_details=False, chart_images=None, report_title=None):
+def create_pdf_report(df, sold_df, metrics, missed_df, include_missed, dealer_group=None, include_dealer_details=False, chart_images=None, report_title=None,
+                      store_df=None, store_note=None):
     """
     Client PDF. Section order and titles mirror the PowerPoint deck so the two
     read as the same report: Executive Summary, Traffic Mix, What Sold,
@@ -1879,12 +1900,16 @@ def create_pdf_report(df, sold_df, metrics, missed_df, include_missed, dealer_gr
             for (w, _h), v in zip(cols[1:], vals):
                 pdf.cell(w, 8, v, border=1)
             pdf.ln()
+        if store_note:
+            pdf.ln(1)
+            pdf.set_font("Arial", "I", 7)
+            pdf.multi_cell(0, 4, safe_str(store_note))
         pdf.ln(6)
 
     # --- Dealer Profiles (one page per dealer) ---
     if include_dealer_details and has_group:
         for dealer in dealer_group['Dealer'].tolist():
-            dealer_sold = sold_df[sold_df['Dealer'] == dealer] if sold_df is not None and not sold_df.empty else pd.DataFrame()
+            dealer_sold = store_rows(sold_df, store_df, dealer)
             dealer_missed = missed_df[missed_df['Dealer'] == dealer] if not missed_df.empty else pd.DataFrame()
             if dealer_sold.empty and dealer_missed.empty:
                 continue
@@ -2720,6 +2745,8 @@ if run_analysis_clicked:
             pass 
     
         st.session_state.history[report_id] = df
+        st.session_state.setdefault('report_scan_notes', {})[report_id] = {
+            'recheck': dict(_sum.recheck or {})}
         st.session_state.current_report_id = report_id
         st.session_state.report_inputs[report_id] = {
             'month': st.session_state.get('report_month_sel'),
@@ -3125,6 +3152,37 @@ if st.session_state.current_report_id is not None:
     else:
         missed_df = df[(df['Sold_Status'] == 'Available') & (df['Category'].str.contains('VDP', na=False)) & (df['Attributed Unique Visitors'] >= min_visitors)].sort_values('Attributed Unique Visitors', ascending=False).head(10)
 
+    # Store figures: each store counts every car viewed on its own site (the
+    # group figures above count a shared car once). One engine function.
+    try:
+        _sf = store_frame(df)
+        s_vdp_df = _sf[_sf['Attributed Unique Visitors'] >= min_visitors]
+    except Exception:
+        s_vdp_df = vdp_df
+    s_sold_df = s_vdp_df[s_vdp_df['Is Sold']]
+
+    # --- SPOT-CHECK NOTE (screen only, never in exports) ---
+    try:
+        _unconf = unconfirmed_404_sites(s_sold_df)
+    except Exception:
+        _unconf = []
+    if _unconf:
+        _who = "; ".join(f"**{u['dealer']}** ({u['not_found_no_vin']} of {u['sold']})" for u in _unconf)
+        st.warning(f"🔎 **Spot-check before sending.** At {_who}, most sold vehicles are pages that now "
+                   f"show \"page not found\" and never showed a VIN, so the sale can't be confirmed from "
+                   f"the page. Open a few sold links on the dealer's site before this goes to the client.")
+
+    _rc = ((st.session_state.get('report_scan_notes') or {}).get(
+        st.session_state.current_report_id) or {}).get('recheck') or {}
+    if _rc.get('over_limit'):
+        st.warning(f"⚠️ **Recheck limit reached.** {_rc['over_limit']} car(s) whose page showed \"page not "
+                   f"found\" weren't rechecked under the dealer's other used/CPO address, so they stay "
+                   f"counted as sold. Spot-check a few before sending.")
+    if _rc and is_admin():
+        st.caption(f"Admin · /used–/cpo recheck (limit {_rc.get('limit', 0)}): {_rc.get('used', 0)} checked, "
+                   f"{_rc.get('flipped', 0)} found still listed, {_rc.get('refused', 0)} could not be read, "
+                   f"{_rc.get('over_limit', 0)} over the limit")
+
     st.markdown("### 📊 Executive Summary")
     _pre_ctx = build_report_context(
         min_visitors=min_visitors,
@@ -3302,6 +3360,7 @@ if st.session_state.current_report_id is not None:
 
     domain_count = df['Dealer'].nunique()
     dealer_group_export = None
+    store_note = None
 
     if domain_count > 1:
         st.markdown(f"### 🏢 Auto Group Breakdown ({domain_count} Sites)")
@@ -3318,19 +3377,19 @@ if st.session_state.current_report_id is not None:
                            "turn on **Dealer Deep Dives** under Export Reports.")
 
         t2_visitors = df.groupby('Dealer')['Attributed Unique Visitors'].sum().reset_index(name='Total Visitors')
-        t2_vdps = vdp_df.groupby('Dealer').agg(
+        t2_vdps = s_vdp_df.groupby('Dealer').agg(
             VDPs_Shopped=('Category', 'count'),
             Pipeline_Value=('Est. Value', 'sum')
         ).reset_index()
 
-        t2_sold = sold_df.groupby('Dealer').agg(
+        t2_sold = s_sold_df.groupby('Dealer').agg(
             Units_Sold=('Is Sold', 'count'),
             Est_Rev_Sold=('Est. Value', 'sum')
         ).reset_index()
 
         dealer_group = t2_visitors.merge(t2_vdps, on='Dealer', how='left').merge(t2_sold, on='Dealer', how='left').fillna(0)
         if he is not None:
-            _he_sold = sold_df[sold_df['Attributed Unique Visitors'] >= he['threshold']]
+            _he_sold = s_sold_df[s_sold_df['Attributed Unique Visitors'] >= he['threshold']]
             dealer_group = dealer_group.merge(
                 _he_sold.groupby('Dealer').size().reset_index(name='High-Engagement Sold'),
                 on='Dealer', how='left')
@@ -3355,6 +3414,9 @@ if st.session_state.current_report_id is not None:
         })
 
         dealer_group_export = dealer_group.sort_values('Total Visitors', ascending=False)
+        store_note = STORE_OVERLAP_NOTE if (
+            int(dealer_group_export['Units Sold'].sum()) > len(sold_df)
+            or int(dealer_group_export['VDPs Shopped'].sum()) > len(vdp_df)) else None
 
         if show_tier2:
             cA, cB = st.columns(2)
@@ -3378,6 +3440,8 @@ if st.session_state.current_report_id is not None:
             st.dataframe(display_group, column_config={
                 "Look-to-Book (%)": st.column_config.NumberColumn(format="%.1f%%")
             }, use_container_width=True, hide_index=True)
+            if store_note:
+                st.caption(store_note)
 
         if show_deep_dives:
             st.markdown("#### 🔍 Store Deep Dives")
@@ -3388,9 +3452,9 @@ if st.session_state.current_report_id is not None:
                            if 'High-Engagement Sold' in dealer_group_export.columns else "")
                 with st.expander(f"🏢 {dealer_name} — {int(_gr['Units Sold'])} sold · "
                                  f"{_gr['Look-to-Book (%)']}% look-to-book{_he_bit}", expanded=expand_all):
-                    d_sold = sold_df[sold_df['Dealer'] == dealer_name]
+                    d_sold = s_sold_df[s_sold_df['Dealer'] == dealer_name]
                     missed_threshold_local = max(avg_v, min_visitors) if not sold_df.empty else min_visitors
-                    d_missed = df[(df['Dealer'] == dealer_name) & (df['Sold_Status'] == 'Available') & (df['Category'].str.contains('VDP', na=False)) & (df['Attributed Unique Visitors'] >= missed_threshold_local)]
+                    d_missed = s_vdp_df[(s_vdp_df['Dealer'] == dealer_name) & (s_vdp_df['Sold_Status'] == 'Available') & (s_vdp_df['Attributed Unique Visitors'] >= missed_threshold_local)]
                     
                     if d_sold.empty and d_missed.empty:
                         st.info("No actionable sales or high-interest missed opportunities meet the current thresholds for this dealer.")
@@ -3504,14 +3568,16 @@ if st.session_state.current_report_id is not None:
     def _make_pdf():
         return create_pdf_report(df, sold_df, metrics_bundle, export_missed_df, include_missed_in_pdf,
                                  dealer_group_export, include_dealer_details,
-                                 chart_images=_chart_images(), report_title=_report_name)
+                                 chart_images=_chart_images(), report_title=_report_name,
+                                 store_df=s_vdp_df, store_note=store_note)
 
     def _make_pptx():
         return build_pptx_report(df, sold_df, metrics_bundle, _chart_images(), _report_name,
                                  missed_df=export_missed_df,
                                  dealer_group=dealer_group_export,
                                  include_dealer_details=include_dealer_details,
-                                 include_missed=include_missed_in_pdf)
+                                 include_missed=include_missed_in_pdf,
+                                 store_df=s_vdp_df, store_note=store_note)
 
     _deferred = 'callable' in (st.download_button.__doc__ or '')
     try:
