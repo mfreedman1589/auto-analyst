@@ -212,9 +212,9 @@ group.
   from them, so a store's figures are the deck's own.
 - `meta.group_name` is the `group_name` passed in (what a rep entered), else
   the name of the one real group site, else absent. It is never a store's name.
-- `unpriced_vehicles` (totals and each site): viewed vehicles with no
-  reference price. They carry no value and are in no dollar figure or price
-  tier.
+- `fallback_priced_vehicles` (totals and each site): viewed vehicles whose
+  model and make have no reference price, valued from `FALLBACK_PRICE`. For
+  the rep's notes, never client copy; the dollar figures include them.
 
 ### Vehicle keys, counts and the recheck
 
@@ -263,10 +263,12 @@ group.
 - **Rooftops.** `single_make_sites(frame)`: domains whose new vehicle pages
   are one make. Pass it as `rooftops` to `is_group_site_url`; with no sheet
   flag and no name to go on, such a site is a store, not the group site.
-- **Prices.** `estimate_value` returns `None` for a vehicle whose model and
-  make have no reference price (it used to return a flat $35,000);
-  `get_price_tier` then gives `UNPRICED_TIER`, and `priced_tier_counts(frame)`
-  leaves those vehicles out of tier charts.
+- **Prices.** A vehicle whose model and make have no reference price is
+  still valued from the flat `FALLBACK_PRICE` ($35,000 new, depreciated by age
+  when used). `fallback_priced(frame)` says which rows those are. The strict
+  rule (no value at all for them) waits for reference prices: `get_price_tier`
+  already gives `UNPRICED_TIER` for a missing value and
+  `priced_tier_counts(frame)` leaves such rows out of tier charts.
 
 ### Other functions
 

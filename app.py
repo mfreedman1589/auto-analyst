@@ -47,6 +47,7 @@ from auto_analyst_engine.marketcheck import (
 from auto_analyst_engine.facts import (
     HE_MIN_GROUP_VIEWED, HE_MIN_LIFT_PTS, HE_MIN_SOLD_FOR_EXPORT, high_engagement_stats,
     build_facts_json, facts_filename, priced_tier_counts, has_hybrid_versions, HYBRID_NOTE,)
+from auto_analyst_engine.vehicles import fallback_priced
 from auto_analyst_engine.scan import (
     VisitsColumnNotFound, prepare_page_visits, run_scan,)
 
@@ -1022,18 +1023,12 @@ CLIENT_GLOSSARY = [
      "historical snapshot."),
 ]
 
-def client_glossary(he=None, lookback=False, unpriced=0, hybrid_note=False):
+def client_glossary(he=None, lookback=False, hybrid_note=False):
     """CLIENT_GLOSSARY, plus the High-Engagement Sales entry when the export
     includes that subset (inserted right after Look-to-Book), and the Lookback
-    Window entry when the report shows one. `unpriced`: viewed vehicles with
-    no reference price, named in the Est. Value Sold entry. `hybrid_note`:
-    the model tables rolled a hybrid or plug-in version into its base model."""
+    Window entry when the report shows one. `hybrid_note`: the model tables
+    rolled a hybrid or plug-in version into its base model."""
     items = list(CLIENT_GLOSSARY)
-    if unpriced:
-        items = [(h, b + (f" {int(unpriced):,} viewed vehicle{'s' if int(unpriced) != 1 else ''} "
-                          f"had no reference price and {'are' if int(unpriced) != 1 else 'is'} "
-                          f"left out of the dollar figures.") if h == "Est. Value Sold" else b)
-                 for h, b in items]
     if hybrid_note:
         items = [(h, b + " " + HYBRID_NOTE if h == "Methodology Note" else b) for h, b in items]
     if lookback:
@@ -1473,7 +1468,6 @@ def build_pptx_report(df, sold_df, metrics, chart_images, report_title,
     # --- Glossary & Methodology ---
     sg2 = new_slide("Glossary & Methodology")
     glossary = client_glossary(he if he_on else None, lookback=bool(ctx.get('lookback_days') is not None),
-                               unpriced=metrics.get('unpriced') or 0,
                                hybrid_note=bool(metrics.get('hybrid_note')))
     # Tighter type when the optional entries (High-Engagement, Lookback) are
     # included, so the Methodology Note never runs into the footer.
@@ -1941,7 +1935,6 @@ def create_pdf_report(df, sold_df, metrics, missed_df, include_missed, dealer_gr
     # --- GLOSSARY & METHODOLOGY ---
     section("Glossary & Methodology", new_page=True, numbered=False)
     for g_head, g_body in client_glossary(he if he_on else None, lookback=bool(_ctx.get('lookback_days') is not None),
-                                          unpriced=metrics.get('unpriced') or 0,
                                           hybrid_note=bool(metrics.get('hybrid_note'))):
         pdf.set_font("Arial", "B", 10)
         pdf.set_text_color(10, 31, 92)
@@ -3157,8 +3150,12 @@ if st.session_state.current_report_id is not None:
     m_units = len(sold_df)
     m_rev = sold_df['Est. Value'].sum()
     m_pipe = vdp_df['Est. Value'].sum()
-    # Vehicles with no reference price carry no value and are named, not defaulted.
-    m_unpriced = int(pd.to_numeric(vdp_df['Est. Value'], errors='coerce').isna().sum())
+    # Vehicles valued from the flat fallback (no reference price for the model
+    # or make): counted for the rep's note below, never in an export.
+    try:
+        m_fallback = int(fallback_priced(vdp_df).sum())
+    except Exception:
+        m_fallback = 0
     m_ltb = (len(sold_df)/len(vdp_df)*100 if len(vdp_df)>0 else 0)
 
     if not sold_df.empty:
@@ -3188,6 +3185,12 @@ if st.session_state.current_report_id is not None:
                    f"show \"page not found\" and never showed a VIN, so the sale can't be confirmed from "
                    f"the page. Open a few sold links on the dealer's site before this goes to the client.")
 
+    # --- PRICING NOTE (screen only, never in exports) ---
+    if m_fallback:
+        st.caption(f"📝 Review note: {m_fallback:,} of {len(vdp_df):,} viewed vehicles have no reference "
+                   f"price for their model or make and are valued from the flat $35,000 fallback "
+                   f"(depreciated by age when used). The dollar figures include them.")
+
     _rc = ((st.session_state.get('report_scan_notes') or {}).get(
         st.session_state.current_report_id) or {}).get('recheck') or {}
     if _rc.get('over_limit'):
@@ -3209,9 +3212,7 @@ if st.session_state.current_report_id is not None:
     st.caption("Vehicles our campaign audience viewed on the dealer's site.")
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Viewed Vehicles Sold", f"{m_units:,}", help="Vehicles our campaign audience viewed that have since left the lot - influence and velocity, not purchases by our visitors.")
-    m2.metric("Est. Value Sold", f"${m_rev:,.0f}",
-              help=(f"{m_unpriced:,} viewed vehicle(s) had no reference price and are left out "
-                    f"of the dollar figures.") if m_unpriced else None)
+    m2.metric("Est. Value Sold", f"${m_rev:,.0f}")
     m3.metric("Est. Total Value Viewed", f"${m_pipe:,.0f}", help="Estimated value of every vehicle our audience viewed - sold, still listed, and unconfirmed. Sizes the in-market demand the campaign reached.")
     _chip = ltb_chip_text({'new_ltb': f"{new_ltb:.1f}", 'used_ltb': f"{used_ltb:.1f}",
                            'new_viewed': len(new_vdp_all), 'used_viewed': len(used_vdp_all)})
@@ -3570,7 +3571,7 @@ if st.session_state.current_report_id is not None:
     metrics_bundle = {'units_sold': m_units, 'rev_sold': m_rev, 'pipeline': m_pipe, 'ltb': f"{m_ltb:.1f}", 'new_ltb': f"{new_ltb:.1f}", 'used_ltb': f"{used_ltb:.1f}", 'min_visitors': min_visitors, 'context': report_ctx,
                       'vdp_mode': vdp_mode, 'he_threshold': he_threshold, 'high_engagement': he,
                       'new_viewed': len(new_vdp_all), 'used_viewed': len(used_vdp_all),
-                      'unpriced': m_unpriced, 'hybrid_note': has_hybrid_versions(vdp_df)}
+                      'hybrid_note': has_hybrid_versions(vdp_df)}
     export_missed_df = missed_df if not sold_df.empty else pd.DataFrame()
     _rid = st.session_state.current_report_id
 

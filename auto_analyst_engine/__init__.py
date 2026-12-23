@@ -11,7 +11,8 @@ from .vehicles import (normalize_model, decode_vehicle_text, canonical_model, sp
                        display_model_name, estimate_value, get_price_tier, get_year,
                        vin_check_digit_ok, is_plausible_vin, extract_vin, extract_type,
                        clean_name_universal, path_condition, place_tokens,
-                       case_vehicle_name, NAME_CASE, UNPRICED_TIER)
+                       case_vehicle_name, NAME_CASE, UNPRICED_TIER,
+                       fallback_priced, FALLBACK_PRICE)
 from .dealers import (smart_dealer_name, is_group_site_url, dealer_display_name,
                       harvest_names_for_unnamed, resolve_dealer_names,
                       harvest_dealer_name_from_html, single_make_sites)

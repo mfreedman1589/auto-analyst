@@ -7,7 +7,7 @@ import re
 import pandas as pd
 import pytz
 
-from .vehicles import split_make_model, UNPRICED_TIER
+from .vehicles import split_make_model, UNPRICED_TIER, fallback_priced
 from .dealers import _dealer_domain, is_group_site_url, single_make_sites
 from .pages import traffic_category
 
@@ -210,10 +210,11 @@ def _facts_block(scope_df, scope_vdp, scope_sold, scope_missed, he_threshold=Non
         # Same value, clearer name: look-to-book is a sell-through share, not a
         # time measure. faster_condition is kept for older readers.
         block['higher_sell_through_condition'] = block['faster_condition']
-    # Engine change: vehicles with no reference price carry no value; they are
-    # counted here and left out of every dollar figure below.
-    _unpriced = int(pd.to_numeric(scope_vdp['Est. Value'], errors='coerce').isna().sum()) if shopped else 0
-    block['unpriced_vehicles'] = _unpriced or None
+    # Engine change: vehicles whose model and make have no reference price are
+    # valued from the flat fallback. Counted here for the rep; the dollar
+    # figures below include them, as they always have.
+    _fallback = int(fallback_priced(scope_vdp).sum()) if shopped else 0
+    block['fallback_priced_vehicles'] = _fallback or None
     block['est_revenue_sold'] = _num(scope_sold['Est. Value'].sum()) if sold_n else None
     block['est_pipeline_value'] = _num(scope_vdp['Est. Value'].sum()) if shopped else None
     # v2: the part of the shopped value still listed for sale. Unconfirmed

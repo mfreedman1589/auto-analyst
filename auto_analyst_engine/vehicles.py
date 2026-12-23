@@ -251,8 +251,14 @@ def display_model_name(vehicle_name):
 # Base MSRP used for the INEOS Grenadier (see estimate_value).
 GRENADIER_MSRP = 71000
 
+# What a vehicle whose model and make have no reference price is valued from
+# (new: this figure; used: this figure depreciated by age like any other).
+FALLBACK_PRICE = 35000
+
 # --- THE VALUATION ENGINE ---
-def estimate_value(row):
+def estimate_value(row, _basis=False):
+    """`_basis=True` (engine change) returns "model", "make" or "fallback":
+    where the value comes from, instead of the value."""
     # Engine change: names may now carry a hyphen ("CR-V"); prices are matched
     # on the spaced form they always were, so no existing value moves.
     name = str(row['Vehicle Name']).lower().replace('-', ' ')
@@ -286,23 +292,24 @@ def estimate_value(row):
         'nissan': 32000, 'hyundai': 30000, 'kia': 30000, 'subaru': 32000,
         'volkswagen': 32000, 'mazda': 32000, 'volvo': 55000
     }
-    baseline = None
+    baseline = FALLBACK_PRICE
     found_model = False
+    basis = "fallback"
     sorted_models = sorted(MODEL_PRICES.keys(), key=len, reverse=True)
     for model in sorted_models:
         if re.search(r'\b' + re.escape(model) + r'\b', name):
             baseline = MODEL_PRICES[model]
             found_model = True
+            basis = "model"
             break
     if not found_model:
         for brand, price in BRAND_DEFAULTS.items():
             if brand in name:
                 baseline = price
+                basis = "make"
                 break
-    if baseline is None:
-        # Engine change: a make with no reference price used to be valued at a
-        # flat $35,000. It is now unpriced (None) and left out of dollar totals.
-        return None
+    if _basis:
+        return basis
     if 'new' in vehicle_type:
         return int(baseline)
     
@@ -318,6 +325,13 @@ def estimate_value(row):
         for _ in range(age - 1):
             value = value * 0.90
     return int(value)
+
+def fallback_priced(frame):
+    """Engine change: a True/False Series, True where the row's vehicle has no
+    reference price for its model or make and is valued from FALLBACK_PRICE.
+    For the rep's notes and the facts file; the value itself is unchanged."""
+    return frame.apply(lambda r: estimate_value(r, _basis=True) == "fallback", axis=1) \
+        if len(frame) else frame.index.to_series().astype(bool)
 
 UNPRICED_TIER = "Unpriced"
 

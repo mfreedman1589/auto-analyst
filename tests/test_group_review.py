@@ -123,17 +123,18 @@ def test_a_one_model_lot_keeps_its_model():
     assert eng.place_tokens([f"https://www.{ONE}/blog/2024-subaru-guide-{i}.htm" for i in range(20)]) == {}
 
 
-def test_a_make_with_no_reference_price_is_unpriced_not_defaulted():
+def test_a_make_with_no_reference_price_keeps_the_fallback_and_is_flagged():
     df = frame([(page(ONE, "new", "2026-Zzyzx-Roadster", 300), SOLD, 2),
                 (page(ONE, "new", "2026-Subaru-Forester", 301), SOLD, 2),
-                (page(RARE, "new", "2026-Ineos-Grenadier", 302), LISTED, 2)])
+                (page(RARE, "new", "2026-Ineos-Grenadier", 302), LISTED, 2),
+                (page(ONE, "used", "2024-Zzyzx-Roadster", 303), SOLD, 2)])
     values = df["Est. Value"].tolist()
-    assert values[0] != values[0]                         # NaN: unpriced
-    assert df["Price Tier"].tolist()[0] == eng.UNPRICED_TIER
-    assert values[1] == 32000 and values[2] == 71000
-    assert float(df["Est. Value"].sum()) == 103000.0
-    from auto_analyst_engine.facts import priced_tier_counts
-    assert eng.UNPRICED_TIER not in priced_tier_counts(df).index
+    assert values[:3] == [35000, 32000, 71000]            # the fallback is what it always was
+    assert values[3] == int(35000 * 0.85 * 0.90 * 0.90)   # used: depreciated by age (2024 in 2026)
+    assert eng.fallback_priced(df).tolist() == [True, False, False, True]
+    assert df["Price Tier"].tolist()[0] == "Core ($30k-$60k)"
+    # the tier helpers still leave a missing value out, for when the strict rule lands
+    assert eng.get_price_tier(None) == eng.UNPRICED_TIER
 
 
 def test_existing_prices_do_not_move_with_the_new_spelling():
@@ -182,12 +183,12 @@ def test_facts_group_name_and_store_figures():
     assert facts_for(df, group_name="QA-TEST Auto Group")["meta"]["group_name"] == "QA-TEST Auto Group"
 
 
-def test_facts_count_unpriced_vehicles_and_leave_them_out_of_dollars():
+def test_facts_count_fallback_priced_vehicles_and_keep_them_in_dollars():
     df = frame([(page(ONE, "new", "2026-Zzyzx-Roadster", 300), SOLD, 2),
                 (page(ONE, "new", "2026-Subaru-Forester", 301), SOLD, 2)])
     totals = facts_for(df)["totals"]
-    assert totals["unpriced_vehicles"] == 1 and totals["est_revenue_sold"] == 32000
-    assert [t["label"] for t in totals["sold_by_price_tier"]] == ["Core ($30k-$60k)"]
+    assert totals["fallback_priced_vehicles"] == 1 and totals["est_revenue_sold"] == 67000
+    assert "unpriced_vehicles" not in totals
 
 
 def test_facts_name_the_group_only_from_a_real_group_site():
