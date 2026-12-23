@@ -197,7 +197,8 @@ Returns `{"counts": {domain: n}, "calls_used", "status", "stop_reason", "last_er
 
 ```python
 build_facts_json(df, vdp_df, sold_df, missed_df, metrics, report_id,
-                 dealer_group=None, report_ctx=None, report_month=None) -> dict | None
+                 dealer_group=None, report_ctx=None, report_month=None,
+                 store_vdp_df=None, store_sold_df=None, group_name=None) -> dict | None
 facts_filename(report_id, facts) -> str
 ```
 
@@ -206,6 +207,15 @@ function returns `None` (no analysis period, no facts file). Schema version 2,
 unchanged: `schema_version`, `meta`, `sites`, `totals`, and `by_site` for a
 group.
 
+- `store_vdp_df` / `store_sold_df`: the store frames (`store_frame`, filtered
+  the way the deck filters them). When given, each `by_site` block is built
+  from them, so a store's figures are the deck's own.
+- `meta.group_name` is the `group_name` passed in (what a rep entered), else
+  the name of the one real group site, else absent. It is never a store's name.
+- `unpriced_vehicles` (totals and each site): viewed vehicles with no
+  reference price. They carry no value and are in no dollar figure or price
+  tier.
+
 ### Vehicle keys, counts and the recheck
 
 - **Joined rows.** `prepare_page_visits` splits a row that joins several
@@ -213,7 +223,10 @@ group.
   categorizing; `PreparedRows.joined_rows_split` says how many rows it split.
 - **Vehicle key.** `vehicle_keys(frame)`: a VIN, else the listing ID of a
   `/new/`, `/used/` or `/cpo/` page whose name starts with a model year and
-  ends in a hyphen plus exactly 12 hex characters (`listing_id(url)`). A VIN
+  ends in a hyphen plus exactly 12 hex characters (`listing_id(url)`), or the
+  32-character page ID a vehicle address ends in (`page_id(url)`): the same
+  car under `/certified/` and `/used/`, or on two sister stores' sites, is one
+  vehicle even after it has sold and no page shows a VIN. A VIN
   always wins; any other link has no key and is its own vehicle.
   `dedupe_vehicles_by_vin` counts by this key.
 - **Group and store counts.** `count_vehicles(vehicle_pages(frame), {domain:
@@ -231,6 +244,29 @@ group.
 - **Spot-check flag.** `unconfirmed_404_sites(sold_rows)` names stores where
   most sold vehicles are listing-ID pages that were not found and showed no
   VIN. It changes no figure; each app decides how to show it.
+
+### New or used, names, rooftops and prices
+
+- **New or used.** `extract_type(url)` reads the path first
+  (`path_condition`): a `/new/` segment is new; `/used/`, `/certified/`,
+  `/cpo/`, `/exotic-used/`, `/wholesale-used/` are used. The model year only
+  decides when the path says nothing. `categorize` reads
+  `certified-inventory`, `bargain-inventory` and `wholesale-used-inventory`
+  as used searches.
+- **Names.** `place_tokens(urls)` finds a site's own city/state words (the
+  words every page-ID vehicle address on the domain ends with);
+  `clean_name_universal(url, places)` drops them, drops a make written twice,
+  and writes the `NAME_CASE` spellings (RAV4, CR-V, CX-30, WRX, INEOS, ...).
+  `run_scan` does both. Model tables already count a hybrid or plug-in with
+  its base model; `has_hybrid_versions(frame)` says when to print
+  `HYBRID_NOTE`.
+- **Rooftops.** `single_make_sites(frame)`: domains whose new vehicle pages
+  are one make. Pass it as `rooftops` to `is_group_site_url`; with no sheet
+  flag and no name to go on, such a site is a store, not the group site.
+- **Prices.** `estimate_value` returns `None` for a vehicle whose model and
+  make have no reference price (it used to return a flat $35,000);
+  `get_price_tier` then gives `UNPRICED_TIER`, and `priced_tier_counts(frame)`
+  leaves those vehicles out of tier charts.
 
 ### Other functions
 

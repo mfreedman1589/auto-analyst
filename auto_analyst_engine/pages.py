@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 import pandas as pd
 
 from .vehicles import decode_vehicle_text, extract_vin, get_year
-from .dealers import _dealer_domain, _domain_is_group_site
+from .dealers import _dealer_domain, _domain_is_group_site, single_make_sites
 
 # Ad servers / click trackers that occasionally appear in the export. Their rows
 # are not dealer pages and must not count as an extra "dealer" (which would turn
@@ -114,6 +114,21 @@ def listing_id(url):
     except Exception:
         return None
 
+# Engine change: other platforms end each vehicle page in a 32-character page
+# ID (.../2024-make-model-<city>-0b4e4a42ac184abdfb3c758d6119b630.htm). Like
+# the listing ID it stays with the car across /used, /certified and sister
+# stores' sites, and it is all a sold car's page has (the page is gone, so no
+# VIN was read).
+_PAGE_ID_RE = re.compile(r'-([0-9a-f]{32})(?:\.html?)?/?$', re.I)
+
+def page_id(url):
+    """The 32-character page ID a vehicle page's address ends in, else None."""
+    try:
+        m = _PAGE_ID_RE.search(urlparse(str(url).strip()).path)
+        return m.group(1).lower() if m else None
+    except Exception:
+        return None
+
 def listing_prefix_swaps(url):
     """The same listing under the other pre-owned prefix (/used <-> /cpo): a
     car that gets certified (or loses certification) moves, and the old
@@ -132,13 +147,14 @@ def listing_prefix_swaps(url):
         return []
 
 def vehicle_keys(df):
-    """One key per row: its VIN, else - for a listing-ID page that showed no
-    VIN - the VIN any other copy of that listing showed, else "LID:<id>".
-    None for every other row, which is counted as before (its own vehicle)."""
+    """One key per row: its VIN, else - for a listing-ID or page-ID page that
+    showed no VIN - the VIN any other copy of that listing showed, else
+    "LID:<id>". None for every other row, which is counted as before (its own
+    vehicle)."""
     vin = df['VIN'].astype(str).str.upper().str.strip() if 'VIN' in df.columns \
         else pd.Series('', index=df.index)
     has_vin = vin.str.match(_VIN_SHAPE)
-    lid = df['Page Url'].map(listing_id)
+    lid = df['Page Url'].map(lambda u: listing_id(u) or page_id(u))
     lid_vin = {}
     for l, v in zip(lid[has_vin & lid.notna()], vin[has_vin & lid.notna()]):
         lid_vin.setdefault(l, v)
@@ -266,7 +282,8 @@ def dedupe_vehicles_by_vin(df):
             dom_name = {}
             for i in multi.index:
                 dom_name.setdefault(multi.at[i, '_dom'], dealer_of.get(i, ''))
-            is_group = {d: _domain_is_group_site(d, n) for d, n in dom_name.items()}
+            rooftops = single_make_sites(df)
+            is_group = {d: _domain_is_group_site(d, n, rooftops) for d, n in dom_name.items()}
             for _vin, grp in multi.groupby('_vin', sort=False):
                 keep_i = grp.index[0]                          # most-visited copy
                 stores = [i for i in grp.index if not is_group.get(grp.at[i, '_dom'], False)]
@@ -282,6 +299,23 @@ def dedupe_vehicles_by_vin(df):
         if has_sold:
             df.loc[idx, 'Is Sold'] = False
     return df
+
+# Engine change: these inventory searches are pre-owned searches whatever
+# else the address says.
+_USED_SEARCH_RE = re.compile(
+    r'/(certified|bargain|wholesale-used|exotic-used|cpo)(-[a-z]+)*-inventory(/|$)')
+
+def _search_category(u):
+    """Which search a search page is (u is lower case)."""
+    try:
+        path = urlparse(u if '://' in u else 'http://' + u).path
+    except Exception:
+        path = u
+    if _USED_SEARCH_RE.search(path):
+        return 'Used Car Search'
+    if 'new' in u: return 'New Car Search'
+    if 'used' in u or 'preowned' in u: return 'Used Car Search'
+    return 'General Search'
 
 def categorize(u):
     u = str(u).lower()
@@ -304,16 +338,12 @@ def categorize(u):
         return 'Incentives/Offers'
         
     if 'index.htm' in u or u.endswith('searchnew.aspx') or u.endswith('searchused.aspx') or u.endswith('searchall.aspx'):
-        if 'new' in u: return 'New Car Search'
-        if 'used' in u or 'preowned' in u: return 'Used Car Search'
-        return 'General Search'
+        return _search_category(u)
         
     if get_year(u): return 'VDP'
     
     if any(x in u for x in ['search', 'inventory', 'vehicles']):
-        if 'new' in u: return 'New Car Search'
-        if 'used' in u or 'preowned' in u: return 'Used Car Search'
-        return 'General Search'
+        return _search_category(u)
         
     return 'Other'
 

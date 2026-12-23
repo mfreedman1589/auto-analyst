@@ -36,7 +36,7 @@ from auto_analyst_engine.store import (
 from auto_analyst_engine.vehicles import (
     MULTIWORD_MAKES, display_model_name, is_plausible_vin, extract_vin,)
 from auto_analyst_engine.dealers import (
-    _dealer_domain, is_group_site_url,)
+    _dealer_domain, is_group_site_url, single_make_sites,)
 from auto_analyst_engine.counting import store_frame, unconfirmed_404_sites
 from auto_analyst_engine.pages import (
     normalize_report_frame, traffic_category, url_key,)
@@ -46,7 +46,7 @@ from auto_analyst_engine.marketcheck import (
     redact_secrets,)
 from auto_analyst_engine.facts import (
     HE_MIN_GROUP_VIEWED, HE_MIN_LIFT_PTS, HE_MIN_SOLD_FOR_EXPORT, high_engagement_stats,
-    build_facts_json, facts_filename,)
+    build_facts_json, facts_filename, priced_tier_counts, has_hybrid_versions, HYBRID_NOTE,)
 from auto_analyst_engine.scan import (
     VisitsColumnNotFound, prepare_page_visits, run_scan,)
 
@@ -464,7 +464,8 @@ def report_display_name(df, report_id, rep_name=None):
             first_url = df.groupby('Dealer')['Page Url'].agg(
                 lambda s_: s_.map(_dealer_domain).value_counts().index[0] if len(s_) else '')
             first_url = first_url.map(lambda d_: f"https://{d_}/" if d_ else '')
-            groups = [d for d in dealers if is_group_site_url(first_url.get(d, ''), True)]
+            _rooftops = single_make_sites(df)
+            groups = [d for d in dealers if is_group_site_url(first_url.get(d, ''), True, _rooftops)]
             if len(groups) == 1:
                 return groups[0]
         except Exception:
@@ -663,7 +664,7 @@ def build_summary_chart_images(df, sold_df):
         except Exception:
             pass
         try:
-            tier = sold_df['Price Tier'].value_counts()
+            tier = priced_tier_counts(sold_df)
             tier = tier.reindex([t for t in TIER_ORDER if t in tier.index]
                                 + [t for t in tier.index if t not in TIER_ORDER])
             images['tiers'] = _donut_chart(
@@ -1021,11 +1022,20 @@ CLIENT_GLOSSARY = [
      "historical snapshot."),
 ]
 
-def client_glossary(he=None, lookback=False):
+def client_glossary(he=None, lookback=False, unpriced=0, hybrid_note=False):
     """CLIENT_GLOSSARY, plus the High-Engagement Sales entry when the export
     includes that subset (inserted right after Look-to-Book), and the Lookback
-    Window entry when the report shows one."""
+    Window entry when the report shows one. `unpriced`: viewed vehicles with
+    no reference price, named in the Est. Value Sold entry. `hybrid_note`:
+    the model tables rolled a hybrid or plug-in version into its base model."""
     items = list(CLIENT_GLOSSARY)
+    if unpriced:
+        items = [(h, b + (f" {int(unpriced):,} viewed vehicle{'s' if int(unpriced) != 1 else ''} "
+                          f"had no reference price and {'are' if int(unpriced) != 1 else 'is'} "
+                          f"left out of the dollar figures.") if h == "Est. Value Sold" else b)
+                 for h, b in items]
+    if hybrid_note:
+        items = [(h, b + " " + HYBRID_NOTE if h == "Methodology Note" else b) for h, b in items]
     if lookback:
         idx = next((i for i, (h, _b) in enumerate(items) if h == "Methodology Note"), len(items))
         items.insert(idx, ("Lookback Window",
@@ -1462,7 +1472,9 @@ def build_pptx_report(df, sold_df, metrics, chart_images, report_title,
 
     # --- Glossary & Methodology ---
     sg2 = new_slide("Glossary & Methodology")
-    glossary = client_glossary(he if he_on else None, lookback=bool(ctx.get('lookback_days') is not None))
+    glossary = client_glossary(he if he_on else None, lookback=bool(ctx.get('lookback_days') is not None),
+                               unpriced=metrics.get('unpriced') or 0,
+                               hybrid_note=bool(metrics.get('hybrid_note')))
     # Tighter type when the optional entries (High-Engagement, Lookback) are
     # included, so the Methodology Note never runs into the footer.
     _dense = len(glossary) > 8
@@ -1806,9 +1818,9 @@ def create_pdf_report(df, sold_df, metrics, missed_df, include_missed, dealer_gr
         subhead("Sales Mix (New vs Used)")
         mix_table(sold_df['Type'].value_counts(), "Type")
         pdf.ln(4)
-        fit_table(sold_df['Price Tier'].nunique(), extra=8)
+        tiers = priced_tier_counts(sold_df)
+        fit_table(len(tiers), extra=8)
         subhead("Sold Value Tiers")
-        tiers = sold_df['Price Tier'].value_counts()
         tiers = tiers.reindex([t for t in TIER_ORDER if t in tiers.index]
                               + [t for t in tiers.index if t not in TIER_ORDER])
         mix_table(tiers, "Price Tier")
@@ -1928,7 +1940,9 @@ def create_pdf_report(df, sold_df, metrics, missed_df, include_missed, dealer_gr
 
     # --- GLOSSARY & METHODOLOGY ---
     section("Glossary & Methodology", new_page=True, numbered=False)
-    for g_head, g_body in client_glossary(he if he_on else None, lookback=bool(_ctx.get('lookback_days') is not None)):
+    for g_head, g_body in client_glossary(he if he_on else None, lookback=bool(_ctx.get('lookback_days') is not None),
+                                          unpriced=metrics.get('unpriced') or 0,
+                                          hybrid_note=bool(metrics.get('hybrid_note'))):
         pdf.set_font("Arial", "B", 10)
         pdf.set_text_color(10, 31, 92)
         pdf.cell(0, 7, safe_str(g_head), ln=True)
@@ -3143,6 +3157,8 @@ if st.session_state.current_report_id is not None:
     m_units = len(sold_df)
     m_rev = sold_df['Est. Value'].sum()
     m_pipe = vdp_df['Est. Value'].sum()
+    # Vehicles with no reference price carry no value and are named, not defaulted.
+    m_unpriced = int(pd.to_numeric(vdp_df['Est. Value'], errors='coerce').isna().sum())
     m_ltb = (len(sold_df)/len(vdp_df)*100 if len(vdp_df)>0 else 0)
 
     if not sold_df.empty:
@@ -3193,7 +3209,9 @@ if st.session_state.current_report_id is not None:
     st.caption("Vehicles our campaign audience viewed on the dealer's site.")
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Viewed Vehicles Sold", f"{m_units:,}", help="Vehicles our campaign audience viewed that have since left the lot - influence and velocity, not purchases by our visitors.")
-    m2.metric("Est. Value Sold", f"${m_rev:,.0f}")
+    m2.metric("Est. Value Sold", f"${m_rev:,.0f}",
+              help=(f"{m_unpriced:,} viewed vehicle(s) had no reference price and are left out "
+                    f"of the dollar figures.") if m_unpriced else None)
     m3.metric("Est. Total Value Viewed", f"${m_pipe:,.0f}", help="Estimated value of every vehicle our audience viewed - sold, still listed, and unconfirmed. Sizes the in-market demand the campaign reached.")
     _chip = ltb_chip_text({'new_ltb': f"{new_ltb:.1f}", 'used_ltb': f"{used_ltb:.1f}",
                            'new_viewed': len(new_vdp_all), 'used_viewed': len(used_vdp_all)})
@@ -3341,7 +3359,7 @@ if st.session_state.current_report_id is not None:
     with c3:
         st.markdown("**Sold Value Tiers**")
         if not sold_df.empty:
-            tier_counts = sold_df['Price Tier'].value_counts().reset_index()
+            tier_counts = priced_tier_counts(sold_df).reset_index()
             tier_counts.columns = ['Price Tier', 'Count']
             fig3 = px.pie(tier_counts, values='Count', names='Price Tier', color='Price Tier',
                           color_discrete_map=TIER_COLORS, category_orders={'Price Tier': TIER_ORDER},
@@ -3349,7 +3367,7 @@ if st.session_state.current_report_id is not None:
             fig3.update_traces(textposition='inside', textinfo='percent+label')
             st.plotly_chart(fig3, use_container_width=True)
             if he is not None and he['sold']:
-                _cmp = mix_compare_plotly(sold_df['Price Tier'].value_counts().to_dict(),
+                _cmp = mix_compare_plotly(priced_tier_counts(sold_df).to_dict(),
                                           he['sold_tier_counts'], TIER_ORDER, TIER_COLORS,
                                           he['threshold'])
                 if _cmp is not None:
@@ -3551,7 +3569,8 @@ if st.session_state.current_report_id is not None:
 
     metrics_bundle = {'units_sold': m_units, 'rev_sold': m_rev, 'pipeline': m_pipe, 'ltb': f"{m_ltb:.1f}", 'new_ltb': f"{new_ltb:.1f}", 'used_ltb': f"{used_ltb:.1f}", 'min_visitors': min_visitors, 'context': report_ctx,
                       'vdp_mode': vdp_mode, 'he_threshold': he_threshold, 'high_engagement': he,
-                      'new_viewed': len(new_vdp_all), 'used_viewed': len(used_vdp_all)}
+                      'new_viewed': len(new_vdp_all), 'used_viewed': len(used_vdp_all),
+                      'unpriced': m_unpriced, 'hybrid_note': has_hybrid_versions(vdp_df)}
     export_missed_df = missed_df if not sold_df.empty else pd.DataFrame()
     _rid = st.session_state.current_report_id
 
@@ -3619,7 +3638,9 @@ if st.session_state.current_report_id is not None:
                                                metrics_bundle, _report_name,
                                                dealer_group=dealer_group_export,
                                                report_ctx=report_ctx,
-                                               report_month=_ri.get('month'))
+                                               report_month=_ri.get('month'),
+                                               store_vdp_df=s_vdp_df, store_sold_df=s_sold_df,
+                                               group_name=_ri.get('name'))
               if facts_payload:
                   facts_bytes = json.dumps(facts_payload, indent=2).encode('utf-8')
                   facts_name = facts_filename(_rid, facts_payload)

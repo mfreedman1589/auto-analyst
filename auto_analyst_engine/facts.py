@@ -7,8 +7,8 @@ import re
 import pandas as pd
 import pytz
 
-from .vehicles import split_make_model
-from .dealers import _dealer_domain, is_group_site_url
+from .vehicles import split_make_model, UNPRICED_TIER
+from .dealers import _dealer_domain, is_group_site_url, single_make_sites
 from .pages import traffic_category
 
 # The full report stays the primary view; vehicles that drew T+ campaign visits
@@ -20,6 +20,25 @@ from .pages import traffic_category
 HE_MIN_GROUP_VIEWED = 20     # viewed vehicles needed on EACH side of a comparison
 HE_MIN_LIFT_PTS = 5.0        # look-to-book points the T+ group must lead by (all vehicles)
 HE_MIN_SOLD_FOR_EXPORT = 3   # fewer high-engagement sales than this -> exports skip it
+
+def priced_tier_counts(frame):
+    """Engine change: a frame's vehicles by price tier, unpriced vehicles
+    (no reference price) left out. Every tier chart and table reads this."""
+    tiers = frame['Price Tier']
+    return tiers[tiers.astype(str) != UNPRICED_TIER].value_counts()
+
+
+HYBRID_NOTE = "Model tables count hybrid and plug-in versions with the base model."
+
+
+def has_hybrid_versions(frame):
+    """True when any of the frame's vehicle names is a hybrid or plug-in
+    version, so the model tables' roll-up note applies."""
+    if frame is None or len(frame) == 0 or 'Vehicle Name' not in frame.columns:
+        return False
+    return bool(frame['Vehicle Name'].astype(str).str.contains(
+        r'\b(?:hybrid|plug[ -]?in|phev)\b', case=False, regex=True).any())
+
 
 def high_engagement_stats(vdp_all, threshold):
     """
@@ -57,8 +76,8 @@ def high_engagement_stats(vdp_all, threshold):
     he['sold_type_counts'] = {str(k): int(v) for k, v in he_sold_rows['Type'].value_counts().items()}
     _all_sold_rows = vdp_all[sold]
     he['all_type_counts'] = {str(k): int(v) for k, v in _all_sold_rows['Type'].value_counts().items()}
-    he['all_tier_counts'] = {str(k): int(v) for k, v in _all_sold_rows['Price Tier'].value_counts().items()}
-    he['sold_tier_counts'] = {str(k): int(v) for k, v in he_sold_rows['Price Tier'].value_counts().items()}
+    he['all_tier_counts'] = {str(k): int(v) for k, v in priced_tier_counts(_all_sold_rows).items()}
+    he['sold_tier_counts'] = {str(k): int(v) for k, v in priced_tier_counts(he_sold_rows).items()}
 
     # Comparison clusters: all vehicles, then like-for-like by condition.
     groups = []
@@ -97,7 +116,7 @@ INFLUENCE_BENCHMARK_VISITS = 30
 INFLUENCE_THRESHOLD_VISITS = INFLUENCE_BENCHMARK_VISITS // 2
 
 FACTS_SCHEMA_VERSION = 2
-APP_BUILD = "2026.10.26"   # bump on release; surfaced in the facts export
+APP_BUILD = "2026.12.23"   # bump on release; surfaced in the facts export
 
 def _num(v):
     """Plain JSON number, or None. Never returns 0 for missing input."""
@@ -191,6 +210,10 @@ def _facts_block(scope_df, scope_vdp, scope_sold, scope_missed, he_threshold=Non
         # Same value, clearer name: look-to-book is a sell-through share, not a
         # time measure. faster_condition is kept for older readers.
         block['higher_sell_through_condition'] = block['faster_condition']
+    # Engine change: vehicles with no reference price carry no value; they are
+    # counted here and left out of every dollar figure below.
+    _unpriced = int(pd.to_numeric(scope_vdp['Est. Value'], errors='coerce').isna().sum()) if shopped else 0
+    block['unpriced_vehicles'] = _unpriced or None
     block['est_revenue_sold'] = _num(scope_sold['Est. Value'].sum()) if sold_n else None
     block['est_pipeline_value'] = _num(scope_vdp['Est. Value'].sum()) if shopped else None
     # v2: the part of the shopped value still listed for sale. Unconfirmed
@@ -226,7 +249,7 @@ def _facts_block(scope_df, scope_vdp, scope_sold, scope_missed, he_threshold=Non
         block['sold_by_make_model'] = rows or None
         block['top_sellers'] = rows[:5] or None
 
-        tiers = scope_sold['Price Tier'].value_counts()
+        tiers = priced_tier_counts(scope_sold)
         block['sold_by_price_tier'] = [
             {'tier': _slug(k).upper().replace('-', '_'), 'label': str(k), 'count': int(v)}
             for k, v in tiers.items()] or None
@@ -238,7 +261,8 @@ def _facts_block(scope_df, scope_vdp, scope_sold, scope_missed, he_threshold=Non
 
     # ---- v2: what the audience SHOPPED (not just what sold) ----
     if shopped:
-        tiers_all = scope_vdp['Price Tier'].fillna('Unknown').astype(str).value_counts()
+        tiers_all = priced_tier_counts(scope_vdp.assign(
+            **{'Price Tier': scope_vdp['Price Tier'].fillna('Unknown').astype(str)}))
         block['shopped_by_price_tier'] = [
             {'tier': _slug(k).upper().replace('-', '_'), 'label': str(k), 'count': int(v)}
             for k, v in tiers_all.items()] or None
@@ -362,11 +386,17 @@ def _site_data_status(site_rows):
     return {'data_status': 'ok'}
 
 def build_facts_json(df, vdp_df, sold_df, missed_df, metrics, report_id,
-                     dealer_group=None, report_ctx=None, report_month=None):
+                     dealer_group=None, report_ctx=None, report_month=None,
+                     store_vdp_df=None, store_sold_df=None, group_name=None):
     """
     Machine-readable facts export: the same figures the deck presents, as data.
     Built from the frames that feed the charts and tables, so the file cannot
     disagree with the deck. Numbers and labels only — no narrative.
+
+    Engine change: `store_vdp_df` / `store_sold_df` are the store frames the
+    deck's store rows are built from (counting.store_frame, filtered the same
+    way); when given, each site's block is built from them, so a store's
+    figures here are the deck's. `group_name` is the name a rep entered.
     """
     report_ctx = report_ctx or {}
     try:
@@ -389,6 +419,7 @@ def build_facts_json(df, vdp_df, sold_df, missed_df, metrics, report_id,
         'source': 'rep_entered_report_month',
     }
 
+    rooftops = single_make_sites(df)
     sites = []
     for dealer in sorted(df['Dealer'].dropna().unique()):
         d_rows = df[df['Dealer'] == dealer]
@@ -418,7 +449,7 @@ def build_facts_json(df, vdp_df, sold_df, missed_df, metrics, report_id,
             site['domain'] = domain
             site['url'] = f"https://www.{domain}/"
             site['is_group_site'] = bool(is_group_site_url(
-                f"https://{domain}/", df['Dealer'].nunique() > 1))
+                f"https://{domain}/", df['Dealer'].nunique() > 1, rooftops))
         if brands:
             # Derived from the makes actually sold in this report, not a
             # franchise list the app holds.
@@ -445,7 +476,12 @@ def build_facts_json(df, vdp_df, sold_df, missed_df, metrics, report_id,
         'influence_threshold_visits': INFLUENCE_THRESHOLD_VISITS,
     }
     if is_group:
-        meta['group_name'] = str(report_id)
+        # Engine change: the name a rep entered, else the name of the one real
+        # group site. Never a name guessed from the stores (it was the report
+        # name, which could be a store's).
+        _group_sites = [s['dealer_name'] for s in sites if s.get('is_group_site')]
+        meta['group_name'] = (str(group_name).strip() if group_name and str(group_name).strip()
+                              else _group_sites[0] if len(_group_sites) == 1 else None)
     # lookback_days was removed: it is only inventory_scanned_at minus
     # analysis_period.end, both already in meta.
     meta = {k: v for k, v in meta.items() if v is not None}
@@ -471,6 +507,11 @@ def build_facts_json(df, vdp_df, sold_df, missed_df, metrics, report_id,
             s_df = df[df['Dealer'] == dealer]
             s_vdp = vdp_df[vdp_df['Dealer'] == dealer]
             s_sold = sold_df[sold_df['Dealer'] == dealer] if not sold_df.empty else sold_df
+            if store_vdp_df is not None:
+                s_vdp = store_vdp_df[store_vdp_df['Dealer'] == dealer]
+                _ss = store_sold_df if store_sold_df is not None \
+                    else store_vdp_df[store_vdp_df['Is Sold'].astype(bool)]
+                s_sold = _ss[_ss['Dealer'] == dealer]
             s_missed = (missed_df[missed_df['Dealer'] == dealer]
                         if missed_df is not None and not missed_df.empty else None)
             blk = _facts_block(s_df, s_vdp, s_sold, s_missed, he_threshold=_het)

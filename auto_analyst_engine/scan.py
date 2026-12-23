@@ -24,7 +24,7 @@ from .state import current_state, set_state, use_state, new_recheck_counts, HARV
 from .store import (InMemoryStore, PAGE_ID_PREFIX, inventory_view, merge_inventory, utcnow,
                     vehicle_key)
 from .vehicles import (extract_vin, extract_type, get_year, is_plausible_vin,
-                       clean_name_universal, estimate_value, get_price_tier)
+                       clean_name_universal, estimate_value, get_price_tier, place_tokens)
 from .dealers import (_dealer_domain, dealer_display_name, harvest_names_for_unnamed,
                       resolve_dealer_names)
 from .pages import (categorize, is_ad_tracker_url, model_landing_mask, split_joined_urls,
@@ -517,7 +517,9 @@ def _run_scan(rows, config, store, session_factory, vin_status, progress, should
     df = df_raw.copy()
 
     df['Is Sold'] = df['Sold_Status'].str.startswith('SOLD')
-    df['Vehicle Name'] = df['Page Url'].apply(clean_name_universal)
+    _places = place_tokens(df['Page Url'].tolist())
+    df['Vehicle Name'] = df['Page Url'].apply(
+        lambda u: clean_name_universal(u, _places.get(_dealer_domain(u), ())))
     df['VIN'] = df['Page Url'].apply(
         lambda u: extract_vin(u) if extract_vin(u) != 'N/A'
         else HARVESTED_VINS.get(_vin_key(u), 'N/A'))

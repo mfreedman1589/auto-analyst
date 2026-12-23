@@ -23,7 +23,8 @@ def smart_dealer_name(url, is_multi=False):
     
     brands = ['honda', 'toyota', 'ford', 'chevrolet', 'chevy', 'nissan', 'jeep', 'chrysler', 'dodge', 'ram',
               'hyundai', 'kia', 'vw', 'volkswagen', 'bmw', 'mercedes', 'audi', 'lexus', 'acura',
-              'infiniti', 'subaru', 'mazda', 'volvo', 'porsche', 'buick', 'gmc', 'cadillac', 'lincoln', 'mitsubishi']
+              'infiniti', 'subaru', 'mazda', 'volvo', 'porsche', 'buick', 'gmc', 'cadillac', 'lincoln', 'mitsubishi',
+              'ineos']
     
     modifiers = ['of', 'auto', 'group', 'cars', 'motors', 'dealers', 'cares', 'center', 'city', 'town', 'resale', 'classic', 'one', 'mile', 'superstore']
     
@@ -64,9 +65,31 @@ def _dealer_domain(url):
 _BRAND_WORDS = ['honda', 'toyota', 'ford', 'chevrolet', 'chevy', 'nissan', 'jeep', 'chrysler',
                 'dodge', 'ram', 'hyundai', 'kia', 'vw', 'volkswagen', 'bmw', 'mercedes', 'audi',
                 'lexus', 'acura', 'infiniti', 'subaru', 'mazda', 'volvo', 'porsche', 'buick', 'gmc',
-                'cadillac', 'lincoln', 'mitsubishi', 'genesis', 'land rover', 'jaguar', 'mini']
+                'cadillac', 'lincoln', 'mitsubishi', 'genesis', 'land rover', 'jaguar', 'mini',
+                'ineos']
 
-def is_group_site_url(url, is_multi=False):
+def single_make_sites(frame, min_pages=5, share=0.8):
+    """Engine change: the domains whose own NEW vehicle pages are dominated by
+    one make. Such a site is a rooftop, whatever its name looks like: a group
+    site lists every store's makes. Needs `min_pages` new vehicle pages with a
+    readable make, `share` of them one make. Returns a set of domains."""
+    from .vehicles import clean_name_universal, extract_type, split_make_model
+    if frame is None or len(frame) == 0 or 'Page Url' not in frame.columns:
+        return set()
+    col = next((c for c in ('Traffic Category', 'Category') if c in frame.columns), None)
+    rows = frame[frame[col].astype(str).str.contains('VDP', na=False)] if col else frame
+    makes = {}
+    for url in rows['Page Url']:
+        if extract_type(url) != 'New':
+            continue
+        make = split_make_model(clean_name_universal(url))[0]
+        if make and make != 'UNKNOWN':
+            by = makes.setdefault(_dealer_domain(url), {})
+            by[make] = by.get(make, 0) + 1
+    return {dom for dom, by in makes.items()
+            if sum(by.values()) >= min_pages and max(by.values()) / sum(by.values()) >= share}
+
+def is_group_site_url(url, is_multi=False, rooftops=()):
     """
     True when this site is a group/central site rather than a single rooftop.
     Order of evidence:
@@ -75,7 +98,9 @@ def is_group_site_url(url, is_multi=False):
          name means a rooftop ("QA-TEST Ford of Springfield"); "Group" or
          "Dealerships" means a group site; any other named store (a truck or
          collision center) is a rooftop;
-      3. only with no name at all, the old guess from the domain.
+      3. only with no name at all: a site in `rooftops` (single_make_sites:
+         its own vehicle pages are one make) is a rooftop; else the old guess
+         from the domain.
     """
     dom = _dealer_domain(url)
     flags = current_state().dealer_group_flags or {}
@@ -88,6 +113,8 @@ def is_group_site_url(url, is_multi=False):
         if any(re.search(r'\b' + re.escape(b) + r'\b', low) for b in _BRAND_WORDS):
             return False
         return bool(re.search(r'\b(group|dealerships|auto group|automotive group)\b', low))
+    if dom in (rooftops or ()):
+        return False
     return "(Group/Central Site)" in smart_dealer_name(url, is_multi)
 
 def dealer_display_name(url, is_multi=False):
@@ -157,7 +184,7 @@ def resolve_dealer_names(urls, is_multi=False):
         out[d] = n
     return out
 
-def _domain_is_group_site(dom, dealer_name=None):
+def _domain_is_group_site(dom, dealer_name=None, rooftops=()):
     """Group/central site vs. single store, for dedupe ownership. Uses the
     DealerNames flag, then the dealer's real name (a brand in it = a store),
     then the app's usual detection."""
@@ -171,7 +198,7 @@ def _domain_is_group_site(dom, dealer_name=None):
         if re.search(r'\b(group|dealerships|auto group|automotive group)\b', nm):
             return True
     try:
-        return bool(is_group_site_url(f"https://{dom}/", True))
+        return bool(is_group_site_url(f"https://{dom}/", True, rooftops))
     except Exception:
         return False
 

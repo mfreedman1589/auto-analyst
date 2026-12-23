@@ -213,6 +213,27 @@ def split_make_model(vehicle_name):
     make = MAKE_ALIASES.get(make, make)
     return (make or None, canonical_model(up), raw or None)
 
+# Engine change: names written one way whatever case the address gives them.
+# One table for the vehicle name, the model tables and every app.
+NAME_CASE = {
+    'rav4': 'RAV4', 'wrx': 'WRX', 'brz': 'BRZ', 'ioniq': 'IONIQ', 'gle': 'GLE',
+    'ineos': 'INEOS', 'infiniti': 'INFINITI', 'mini': 'MINI', 'bmw': 'BMW', 'gmc': 'GMC',
+    'cr-v': 'CR-V', 'hr-v': 'HR-V', 'cx-30': 'CX-30', 'cx-5': 'CX-5', 'cx-50': 'CX-50',
+    'cx-70': 'CX-70', 'cx-90': 'CX-90',
+}
+_PAIR_CASE = (
+    (re.compile(r'(?i)\b(cr|hr) v\b'), lambda m: m.group(1).upper() + '-V'),
+    (re.compile(r'(?i)\bcx (\d{1,2})\b'), lambda m: 'CX-' + m.group(1)),
+)
+
+def case_vehicle_name(name):
+    """'2025 Honda Cr V' -> '2025 Honda CR-V', 'Subaru Wrx' -> 'Subaru WRX':
+    the NAME_CASE spellings applied to a name, nothing else touched."""
+    text = str(name or '')
+    for pattern, fix in _PAIR_CASE:
+        text = pattern.sub(fix, text)
+    return ' '.join(NAME_CASE.get(t.lower(), t) for t in text.split(' '))
+
 def display_model_name(vehicle_name):
     """Make + model for the aggregated model tables (dashboard, deck, PDF),
     from the same merge as the facts JSON: 'Ford F-250', 'Mercedes-Benz GLC 300',
@@ -225,11 +246,16 @@ def display_model_name(vehicle_name):
             return tok.upper()
         return tok.title()
     make = mk.title() if len(mk) > 3 else mk.upper()
-    return f"{make} {' '.join(_fmt(t) for t in md.split())}"
+    return case_vehicle_name(f"{make} {' '.join(_fmt(t) for t in md.split())}")
+
+# Base MSRP used for the INEOS Grenadier (see estimate_value).
+GRENADIER_MSRP = 71000
 
 # --- THE VALUATION ENGINE ---
 def estimate_value(row):
-    name = str(row['Vehicle Name']).lower()
+    # Engine change: names may now carry a hyphen ("CR-V"); prices are matched
+    # on the spaced form they always were, so no existing value moves.
+    name = str(row['Vehicle Name']).lower().replace('-', ' ')
     vehicle_type = str(row['Type']).lower()
     MODEL_PRICES = {
         'f-150': 60000, 'f 150': 60000, 'f150': 60000, 'super duty': 80000,
@@ -249,7 +275,8 @@ def estimate_value(row):
         'c-class': 52000, 'e-class': 70000, 'gle': 75000, 'gls': 95000,
         'rx': 58000, 'nx': 48000, 'es': 48000, 'gx': 70000, 'lx': 100000,
         'gv80': 70000, 'gv70': 55000, 'telluride': 48000, 'palisade': 50000,
-        'lyriq': 65000, 'optiq': 54000, 'ct4': 40000, 'ct5': 50000, 'xt4': 40000, 'xt5': 50000
+        'lyriq': 65000, 'optiq': 54000, 'ct4': 40000, 'ct5': 50000, 'xt4': 40000, 'xt5': 50000,
+        'grenadier': GRENADIER_MSRP
     }
     BRAND_DEFAULTS = {
         'cadillac': 65000, 'mercedes': 70000, 'bmw': 65000, 'audi': 60000,
@@ -259,7 +286,7 @@ def estimate_value(row):
         'nissan': 32000, 'hyundai': 30000, 'kia': 30000, 'subaru': 32000,
         'volkswagen': 32000, 'mazda': 32000, 'volvo': 55000
     }
-    baseline = 35000
+    baseline = None
     found_model = False
     sorted_models = sorted(MODEL_PRICES.keys(), key=len, reverse=True)
     for model in sorted_models:
@@ -272,6 +299,10 @@ def estimate_value(row):
             if brand in name:
                 baseline = price
                 break
+    if baseline is None:
+        # Engine change: a make with no reference price used to be valued at a
+        # flat $35,000. It is now unpriced (None) and left out of dollar totals.
+        return None
     if 'new' in vehicle_type:
         return int(baseline)
     
@@ -288,7 +319,11 @@ def estimate_value(row):
             value = value * 0.90
     return int(value)
 
+UNPRICED_TIER = "Unpriced"
+
 def get_price_tier(price):
+    if price is None or price != price:
+        return UNPRICED_TIER
     if price < 30000: return "Budget (<$30k)"
     if price < 60000: return "Core ($30k-$60k)"
     return "Premium ($60k+)"
@@ -350,7 +385,29 @@ def extract_vin(url):
     except:
         return "N/A"
 
+# Engine change: the address path says what a vehicle is. /new/ is new;
+# these are pre-owned, whatever the model year.
+_USED_SEGMENTS = {'used', 'certified', 'cpo', 'exotic-used', 'wholesale-used',
+                  'pre-owned', 'preowned', 'certified-used', 'certified-pre-owned'}
+
+def path_condition(url):
+    """'New' or 'Used' when a path segment says so, else None."""
+    try:
+        u = str(url).strip().lower()
+        path = urlparse(u if '://' in u else 'http://' + u).path
+    except Exception:
+        return None
+    for seg in path.split('/'):
+        if seg == 'new':
+            return 'New'
+        if seg in _USED_SEGMENTS:
+            return 'Used'
+    return None
+
 def extract_type(url):
+    by_path = path_condition(url)
+    if by_path:
+        return by_path
     u = str(url).lower()
     if 'used' in u and 'new' not in u: return 'Used'
     if 'new' in u and 'used' not in u: return 'New'
@@ -358,7 +415,59 @@ def extract_type(url):
     if '/new' in u or '-new-' in u or '=new' in u: return 'New'
     return 'New' if re.search(r'202[5-7]', u) else 'Used'
 
-def clean_name_universal(url):
+_ID_TOKEN = re.compile(r'^[0-9a-f]{12,}$', re.I)
+_PAGE_ID_END = re.compile(r'-[0-9a-f]{12,}(?:[.]html?)?/?$', re.I)
+
+def _slug_tokens(url):
+    """Lower-case tokens of a vehicle page's last path piece, the trailing
+    page ID (and .htm) left off."""
+    try:
+        path = unquote(urlparse(str(url)).path).rstrip('/')
+    except Exception:
+        return []
+    slug = re.sub(r'\.html?$', '', path.split('/')[-1], flags=re.I)
+    toks = [t for t in re.split(r'[-+_ ]+', slug.lower()) if t]
+    while toks and _ID_TOKEN.match(toks[-1]):
+        toks.pop()
+    return toks
+
+def place_tokens(urls, min_pages=10, min_models=3, max_tokens=4):
+    """Engine change: {domain: (tokens)} for sites that write their city (and
+    state) into every vehicle address just before the page ID
+    (".../2026-make-model-<city>-<st>-<id>.htm"). The tokens are whatever
+    every vehicle page on the domain ends with; a site needs `min_pages`
+    pages, and the word before those tokens must take `min_models` different
+    values, so a one-model lot's model is never mistaken for a place."""
+    by_dom = {}
+    for u in urls:
+        if not get_year(u) or not _PAGE_ID_END.search(str(u).split('?')[0].split('#')[0]):
+            continue                       # only pages that end in a page ID
+        toks = _slug_tokens(u)
+        if toks:
+            by_dom.setdefault(re.sub(r'^www\.', '', urlparse(str(u)).netloc.lower()), []).append(toks)
+    out = {}
+    for dom, rows in by_dom.items():
+        if len(rows) < min_pages:
+            continue
+        tail = []
+        for i in range(1, max_tokens + 1):
+            last = {r[-i] if len(r) >= i else None for r in rows}
+            if len(last) != 1 or None in last:
+                break
+            tok = last.pop()
+            if not tok.isalpha():
+                break
+            tail.insert(0, tok)
+        if not tail:
+            continue
+        before = {r[-len(tail) - 1] for r in rows if len(r) > len(tail)}
+        if len(before) >= min_models:
+            out[dom] = tuple(tail)
+    return out
+
+def clean_name_universal(url, places=()):
+    """`places` (engine change): the site's own city/state tokens
+    (place_tokens), dropped from the end of the name."""
     year = get_year(url)
     if not year: return "Unknown Vehicle"
     
@@ -366,10 +475,12 @@ def clean_name_universal(url):
     path_str = parsed.path + (("?" + parsed.query) if parsed.query else "")
     path_str = unquote(path_str)          # "F%2B150" -> "F+150"
     
-    brands = ['Jeep', 'Ford', 'Gmc', 'Toyota', 'Dodge', 'Ram', 'Chrysler', 'Chevrolet', 'Honda', 'Nissan', 'Hyundai', 'Kia', 'Bmw', 'Lexus', 'Volvo', 'Volkswagen', 'Subaru', 'Mazda', 'Mercedes', 'Audi', 'Cadillac', 'Buick', 'Acura', 'Infiniti', 'Lincoln', 'Land Rover', 'Jaguar', 'Porsche', 'Mini']
+    brands = ['Jeep', 'Ford', 'Gmc', 'Toyota', 'Dodge', 'Ram', 'Chrysler', 'Chevrolet', 'Honda', 'Nissan', 'Hyundai', 'Kia', 'Bmw', 'Lexus', 'Volvo', 'Volkswagen', 'Subaru', 'Mazda', 'Mercedes', 'Audi', 'Cadillac', 'Buick', 'Acura', 'Infiniti', 'Lincoln', 'Land Rover', 'Jaguar', 'Porsche', 'Mini', 'Ineos']
     make = ""
+    # Engine change: "Land-Rover" in an address is the make "Land Rover".
+    hay = re.sub(r'[-_+]', ' ', path_str.lower())
     for b in brands:
-        if b.lower() in path_str.lower():
+        if b.lower() in path_str.lower() or (' ' in b and b.lower() in hay):
             make = b.title()
             break
             
@@ -378,10 +489,22 @@ def clean_name_universal(url):
     
     rest = rest.replace('/', ' ').replace('-', ' ').replace('+', ' ').replace('.htm', '').replace('.html', '')
     tokens = rest.split()
+    # Engine change: the page ID, then the site's own city/state, come off the end.
+    while tokens and _ID_TOKEN.match(tokens[-1]):
+        tokens.pop()
+    places = [str(p).lower() for p in (places or ())]
+    if places and [t.lower() for t in tokens[-len(places):]] == places:
+        tokens = tokens[:-len(places)]
     
     junk = ['Baltimore', 'Ephrata', 'Md', 'Maryland', 'Heritage', 'Twin', 'Pine', 'Wholesale', 'New', 'Used', 'Preowned', 'Inventory', 'Parts', 'Service', 'Finance', 'Global', 'Incentives', 'Offers', 'Suv', 'Truck', 'Coupe', 'Sedan', 'Vehicle', 'Vehicles']
     clean_tokens = [t for t in tokens if not (len(t) > 10 and any(c.isdigit() for c in t)) and t.title() not in junk and t.title() != make]
     
     clean_tokens = [t for t in clean_tokens if t != str(year)]
+    # Engine change: a make written again in front of the model
+    # ("Land Rover Land Rover Range Rover") is dropped.
+    make_words = make.lower().split()
+    while len(make_words) > 1 and [t.lower() for t in clean_tokens[:len(make_words)]] == make_words:
+        clean_tokens = clean_tokens[len(make_words):]
     
-    return f"{year} {make} {' '.join(clean_tokens)}".title().strip()
+    name = f"{year} {make} {' '.join(clean_tokens)}".title().strip()
+    return case_vehicle_name(re.sub(r' {2,}', ' ', name))
